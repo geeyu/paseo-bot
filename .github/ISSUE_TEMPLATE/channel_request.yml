@@ -1,0 +1,32 @@
+name: Channel request / 渠道接入请求
+description: Request a new IM channel or report a channel integration issue / 请求新增 IM 渠道或反馈某渠道接入问题
+labels: [channel]
+body:
+  - type: input
+    id: channel-name
+    attributes:
+      label: Channel / platform · 渠道/平台
+      description: Platform name + official API/protocol shape (official bot API / open platform / unofficial protocol) / 平台名 + 官方 API/协议形态（官方 bot API / 开放平台 / 非官方协议）
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Request type / 请求类型
+      options:
+        - New channel / 新渠道接入
+        - Integration issue on a supported channel / 已支持渠道的接入问题
+        - Credential setup guidance / 凭据获取指引
+    validations:
+      required: true
+  - type: textarea
+    id: docs
+    attributes:
+      label: Protocol / docs link · 协议/文档链接
+      description: Official documentation URL; for unofficial protocols include a reference implementation and its license. / 官方文档地址；非官方协议请给出参考实现与许可证。
+  - type: checkboxes
+    id: matrix
+    attributes:
+      label: Checked the matrix / 已查矩阵
+      options:
+        - label: Checked the channel's current coverage in `docs/channel-test-matrix.md` / 已确认 docs/channel-test-matrix.md 中该渠道现状

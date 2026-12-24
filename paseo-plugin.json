@@ -1,0 +1,35 @@
+{
+  "id": "paseo-bot",
+  "name": "机器人",
+  "description": "一个 Space 即一个机器人：专属记忆库、定时巡检、多机器人协作与可插拔 IM 通道（知音楼、飞书、微信、QQ）。",
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/screenshots/im-screen-zh.png",
+    "assets/screenshots/settings-zh.png",
+    "assets/screenshots/language-zh.png",
+    "assets/screenshots/compact-zh.png"
+  ],
+  "translations": {
+    "en": {
+      "name": "Bots",
+      "description": "One Space, one bot: persistent memory, cron schedules, A2A collaboration, and pluggable IM channels (Yach, Feishu, WeChat, QQ).",
+      "media": [
+        "assets/screenshots/im-screen-en.png",
+        "assets/screenshots/settings-en.png",
+        "assets/screenshots/language-en.png",
+        "assets/screenshots/compact-en.png"
+      ]
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.22.0"
+  },
+  "build": [
+    [
+      "npm",
+      "ci",
+      "--omit=dev",
+      "--ignore-scripts"
+    ]
+  ]
+}

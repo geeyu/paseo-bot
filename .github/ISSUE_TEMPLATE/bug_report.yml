@@ -1,0 +1,64 @@
+name: Bug report / Bug 报告
+description: Report a defect in paseo-bot / 报告 paseo-bot 的缺陷
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before filing, check the known pitfalls and §6 debugging workflow in [docs/gotchas.md](https://github.com/geeyu/paseo-bot/blob/main/docs/gotchas.md). / 提交前请先自查 docs/gotchas.md 的已知坑位与 §6 排查工作法。
+        **Redaction / 脱敏提醒**: never paste real tokens, AppSecrets, full user IDs, or private chat content; keep raw stack lines in logs. / 不要粘贴真实 token / AppSecret / 完整用户 ID / 对话隐私内容；日志请保留原始堆栈行。
+  - type: dropdown
+    id: channel
+    attributes:
+      label: Channel / 渠道
+      options:
+        - Yach (知音楼)
+        - Feishu / Lark (飞书)
+        - WeChat (微信)
+        - QQ
+        - Internal Space (本地 Space 机器人)
+        - Bot Console / Web UI (内置控制台)
+        - General / 通用/其他
+    validations:
+      required: true
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Stage / 发生阶段
+      options:
+        - Setup / pairing (接入/配对)
+        - Inbound messages (入站消息)
+        - Reply delivery (回复投递)
+        - Progress / streaming (进度/流式)
+        - Media (媒体收发)
+        - Connection stability (连接稳定性)
+        - Other (其他)
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened / 现象
+      description: Expected vs actual behavior; include redacted `paseo plugin logs paseo-bot` lines for message flows. / 期望行为 vs 实际行为；涉及消息收发请附 `paseo plugin logs paseo-bot` 对应时段日志（已脱敏）。
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps / 复现步骤
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit / 版本/commit
+    validations:
+      required: true
+  - type: checkboxes
+    id: selfcheck
+    attributes:
+      label: Self-check / 自查
+      options:
+        - label: Ran `npm run check:all` green / 已跑 `npm run check:all` 全绿
+        - label: Attached redacted logs / 已附脱敏后日志
+        - label: Confirmed no real credentials or user IDs / 已确认不含真实凭据/用户 ID
