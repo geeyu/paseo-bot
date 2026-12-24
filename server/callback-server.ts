@@ -3,17 +3,28 @@
  * 承接知音楼 `sscard` 按钮点击回调（POST /yach/action），所有动作载荷均做：
  *  1) HMAC-SHA256 签名校验（防伪造）；
  *  2) 服务端内存态 + 24h TTL + 同组互斥单次消费（防重放与二次点击）；
- *  3) 操作者 userId 归属核验（防越权）。
+ *  3) 操作者 userId / allowedActorIds 归属核验（防越权且拒绝时不消费按钮组）。
+ *
+ * 媒体/压缩包/单页 HTML 报告/配图详情页存储与投递已拆分至 `callback-media.ts`，
+ * 配置加载与 SecretStore 覆盖逻辑已拆分至 `callback-config.ts`。
  */
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { basename, extname, join } from "node:path";
+import { join } from "node:path";
 import { z } from "zod";
+import { loadCallbackConfig, type CallbackConfig } from "./callback-config.ts";
+import {
+  CallbackMediaStore,
+  DATA_IMAGE_URI_RE,
+  DEFAULT_MEDIA_TTL_MS,
+  sendHtmlHeadResponse,
+  sendHtmlResponse,
+  sendJsonResponse as sendJson,
+} from "./callback-media.ts";
 import { atomicWrite, WriteChain } from "./files.ts";
-import { callbackConfigPath, sharedMediaRoot } from "./paths.ts";
+import type { GalleryBundleSpec } from "./image-gallery.ts";
 import {
   renderImageStudioHtml,
   renderStudioExpiredHtml,
@@ -22,181 +33,95 @@ import {
   type StudioSessionRecord,
   type StudioSessionSpec,
 } from "./image-studio.ts";
-import {
-  renderGalleryExpiredHtml,
-  renderImageGalleryHtml,
-  type GalleryBundleRecord,
-  type GalleryBundleSpec,
-} from "./image-gallery.ts";
-import { buildZipBuffer, sanitizeZipEntryName } from "./zip.ts";
+import type {
+  ArchiveFileSource,
+  MediaPublisher,
+  PublishedArchive,
+  PublishedMedia,
+  PublishedReport,
+} from "./media/publisher-types.ts";
+import { sharedMediaRoot } from "./paths.ts";
+
+export {
+  callbackConfigSchema,
+  hasLegacyInlineCallbackSecret,
+  loadCallbackConfig,
+  stripInlineCallbackSecret,
+  type CallbackConfig,
+} from "./callback-config.ts";
+export type {
+  ArchiveFileSource,
+  MediaPublisher,
+  PublishedArchive,
+  PublishedMedia,
+  PublishedReport,
+} from "./media/publisher-types.ts";
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_STUDIO_BODY_BYTES = 32 * 1024 * 1024;
 const MAX_PENDING_ACTIONS = 2_000;
 const MAX_STUDIO_SESSIONS = 200;
-const MAX_GALLERY_BUNDLES = 200;
 const MAX_STUDIO_RUNS_PER_SESSION = 10;
 const DEFAULT_TTL_MS = 24 * 60 * 60_000;
 const HANDLER_AWAIT_MS = 3_000;
-const DEFAULT_MEDIA_TTL_MS = 7 * 24 * 60 * 60_000;
-const MAX_MEDIA_BYTES = 15 * 1024 * 1024;
-const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
-const MAX_ARCHIVE_FILES = 50;
-const MAX_MEDIA_FILES = 500;
-const SAFE_MEDIA_FILENAME_RE = /^[a-f0-9]{24,64}\.(?:png|jpe?g|webp|gif|bmp|zip)$/i;
-const DATA_IMAGE_URI_RE = /^data:image\/(png|jpe?g|webp|gif|bmp);base64,([A-Za-z0-9+/=\s]+)$/i;
 
-const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".gif": "image/gif",
-  ".bmp": "image/bmp",
-};
+const STUDIO_ROUTE_RE = /(?:^|\/)studio\/([a-f0-9]{24,64})(?:\/(generate|jobs\/([a-zA-Z0-9_-]{6,64})))?$/i;
+const WEBHOOK_ROUTE_RE = /(?:^|\/)(?:webhook|hooks)\/([a-zA-Z0-9_-]{4,64})$/;
 
-const SERVABLE_MEDIA_MIME_BY_EXT: Readonly<Record<string, string>> = {
-  ...IMAGE_MIME_BY_EXT,
-  ".zip": "application/zip",
-};
+const studioInputSchema = z.object({
+  prompt: z.string().trim().min(1).max(2_000),
+  count: z.number().int().min(1).max(4).default(1),
+  aspectRatio: z.enum(["1:1", "16:9", "9:16", "4:3", "3:4", "2:1"]).default("16:9"),
+  bundleName: z.string().trim().max(48).optional(),
+  visibleInPaseo: z.boolean().default(true),
+  references: z
+    .array(
+      z.object({
+        name: z.string().trim().min(1).max(120),
+        dataUri: z.string().trim().min(20).max(16 * 1024 * 1024),
+      }),
+    )
+    .max(4)
+    .default([]),
+});
 
-const ARCHIVABLE_FILE_EXTS = new Set([
-  ".png",
-  ".jpg",
-  ".jpeg",
-  ".webp",
-  ".gif",
-  ".bmp",
-  ".svg",
-  ".html",
-  ".htm",
-  ".pdf",
-  ".csv",
-  ".json",
-  ".txt",
-  ".md",
-  ".log",
-  ".yaml",
-  ".yml",
-]);
-
-const EXT_BY_DATA_SUBTYPE: Readonly<Record<string, string>> = {
-  png: ".png",
-  jpg: ".jpg",
-  jpeg: ".jpg",
-  webp: ".webp",
-  gif: ".gif",
-  bmp: ".bmp",
-};
-
-export interface PublishedMedia {
-  id: string;
-  filename: string;
-  url: string;
-  contentType: string;
-  size: number;
-  expiresAt: number;
+interface CardActionBase {
+  connectionId: string;
+  chatId: string;
+  expectedUserId?: string;
+  cardTitle: string;
+  cardBody: string;
+  actionUrl?: string;
 }
-
-export interface PublishedArchive extends PublishedMedia {
-  downloadName: string;
-  fileCount: number;
-}
-
-export interface ArchiveFileSource {
-  localPath: string;
-  entryName?: string;
-}
-
-export interface PublishedReport {
-  id: string;
-  url: string;
-  title: string;
-  expiresAt: number;
-}
-
-export interface MediaPublisher {
-  readonly active: boolean;
-  publishFile(localPath: string): Promise<PublishedMedia | null>;
-  publishDataUri(dataUri: string): Promise<PublishedMedia | null>;
-  publishArchive?(
-    files: readonly (string | ArchiveFileSource)[],
-    options?: { name?: string },
-  ): Promise<PublishedArchive | null>;
-  publishReport?(
-    html: string,
-    options?: { title?: string; slug?: string; ttlMs?: number },
-  ): Promise<PublishedReport | null>;
-  registerGalleryBundle?(
-    spec: GalleryBundleSpec,
-    ttlMs?: number,
-  ): { id: string; url: string; expiresAt: number } | null;
-}
-
-export const callbackConfigSchema = z
-  .object({
-    enabled: z.boolean().default(false),
-    host: z.string().trim().default("127.0.0.1"),
-    port: z.number().int().min(0).max(65535).default(18791),
-    publicBaseUrl: z.string().trim().default(""),
-    secret: z.string().trim().default(""),
-  })
-  .strict();
-
-export type CallbackConfig = z.output<typeof callbackConfigSchema>;
 
 export type CardActionSpec =
-  | {
+  | (CardActionBase & {
       kind: "question_choice";
-      connectionId: string;
-      chatId: string;
-      expectedUserId?: string;
       jobId: string;
       agentId: string;
       requestId: string;
       header: string;
       optionLabel: string;
-      cardTitle: string;
-      cardBody: string;
-      actionUrl?: string;
-    }
-    | {
+    })
+  | (CardActionBase & {
       kind: "permission_decision";
-      connectionId: string;
-      chatId: string;
-      expectedUserId?: string;
       /** Optional group operator allowlist checked BEFORE consuming the button group. */
       allowedActorIds?: string[];
       agentId: string;
       requestId: string;
       decision: "allow" | "deny";
       operationLabel: string;
-      cardTitle: string;
-      cardBody: string;
-      actionUrl?: string;
-    }
-  | {
+    })
+  | (CardActionBase & {
       kind: "reminder_ack";
-      connectionId: string;
-      chatId: string;
-      expectedUserId?: string;
       scheduleName: string;
-      cardTitle: string;
-      cardBody: string;
-      actionUrl?: string;
-    }
-  | {
+    })
+  | (CardActionBase & {
       kind: "reminder_snooze";
-      connectionId: string;
-      chatId: string;
-      expectedUserId?: string;
       scheduleName: string;
       reminderText: string;
       snoozeMinutes: number;
-      cardTitle: string;
-      cardBody: string;
-      actionUrl?: string;
-    };
+    });
 
 export interface CallbackContext {
   actionId: string;
@@ -222,6 +147,8 @@ interface StoredAction {
 export interface CallbackServerOptions {
   config?: CallbackConfig | null;
   configPath?: string;
+  /** Optional HMAC secret override (e.g. from SecretStore); used when env var is unset. */
+  secretOverride?: string;
   mediaDir?: string;
   mediaTtlMs?: number;
   onAction: (spec: CardActionSpec, ctx: CallbackContext) => Promise<void>;
@@ -242,40 +169,7 @@ export interface CallbackServerOptions {
   now?: () => number;
 }
 
-export function loadCallbackConfig(filePath = callbackConfigPath()): CallbackConfig | null {
-  const envUrl = process.env.PASEO_BOT_CALLBACK_URL?.trim();
-  const envSecret = process.env.PASEO_BOT_CALLBACK_SECRET?.trim();
-  const envPort = process.env.PASEO_BOT_CALLBACK_PORT?.trim();
-
-  let raw: Record<string, unknown> = {};
-  if (existsSync(filePath)) {
-    try {
-      raw = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>;
-    } catch {
-      return null;
-    }
-  } else if (!envUrl) {
-    return null;
-  }
-
-  const parsed = callbackConfigSchema.safeParse({
-    enabled: raw.enabled ?? Boolean(envUrl),
-    host: raw.host ?? "127.0.0.1",
-    port: envPort ? Number.parseInt(envPort, 10) : (raw.port ?? 18791),
-    publicBaseUrl: envUrl || (typeof raw.publicBaseUrl === "string" ? raw.publicBaseUrl : ""),
-    secret: envSecret || (typeof raw.secret === "string" ? raw.secret : ""),
-  });
-  if (!parsed.success) return null;
-  const cfg = parsed.data;
-  if (!cfg.enabled || !cfg.publicBaseUrl || !/^https?:\/\//i.test(cfg.publicBaseUrl)) {
-    return null;
-  }
-  return {
-    ...cfg,
-    publicBaseUrl: cfg.publicBaseUrl.replace(/\/+$/, ""),
-    secret: cfg.secret || randomBytes(32).toString("hex"),
-  };
-}
+class PayloadTooLargeError extends Error {}
 
 function readJsonBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -306,30 +200,19 @@ function readJsonBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<
   });
 }
 
-function sendHtml(res: ServerResponse, status: number, html: string): void {
-  const bytes = Buffer.from(html, "utf8");
-  res.writeHead(status, {
-    "Content-Type": "text/html; charset=utf-8",
-    "Content-Length": bytes.byteLength,
-    "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
-    "Content-Security-Policy":
-      "default-src 'none'; img-src 'self' https: http: data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; font-src 'self' data:",
-  });
-  res.end(bytes);
-}
-
-class PayloadTooLargeError extends Error {}
-
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  const payload = JSON.stringify(body);
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Content-Length": Buffer.byteLength(payload),
-    "Cache-Control": "no-store",
-  });
-  res.end(payload);
+async function readBodyOrReply(
+  req: IncomingMessage,
+  res: ServerResponse,
+  maxBytes: number,
+  tooLargeBody: unknown,
+  badBody: unknown,
+): Promise<string | null> {
+  try {
+    return await readJsonBody(req, maxBytes);
+  } catch (error) {
+    sendJson(res, error instanceof PayloadTooLargeError ? 413 : 400, error instanceof PayloadTooLargeError ? tooLargeBody : badBody);
+    return null;
+  }
 }
 
 export class CallbackServer implements MediaPublisher {
@@ -337,13 +220,10 @@ export class CallbackServer implements MediaPublisher {
   readonly #log: (level: "info" | "warn" | "error", message: string) => void;
   readonly #now: () => number;
   readonly #mediaDir: string;
-  readonly #mediaTtlMs: number;
+  readonly #mediaStore: CallbackMediaStore;
   readonly #actions = new Map<string, StoredAction>();
   readonly #groups = new Map<string, Set<string>>();
-  readonly #publishedFileCache = new Map<string, PublishedMedia>();
   readonly #studioSessions = new Map<string, StudioSessionRecord>();
-  readonly #galleryBundles = new Map<string, GalleryBundleRecord>();
-  readonly #reports = new Map<string, { id: string; title: string; filename: string; expiresAt: number }>();
   readonly #persistChain = new WriteChain();
 
   #config: CallbackConfig | null = null;
@@ -355,7 +235,12 @@ export class CallbackServer implements MediaPublisher {
     this.#log = options.log ?? (() => {});
     this.#now = options.now ?? (() => Date.now());
     this.#mediaDir = options.mediaDir ?? sharedMediaRoot();
-    this.#mediaTtlMs = options.mediaTtlMs ?? DEFAULT_MEDIA_TTL_MS;
+    this.#mediaStore = new CallbackMediaStore({
+      mediaDir: this.#mediaDir,
+      mediaTtlMs: options.mediaTtlMs ?? DEFAULT_MEDIA_TTL_MS,
+      now: this.#now,
+      getPublicBaseUrl: () => this.publicBaseUrl,
+    });
   }
 
   get active(): boolean {
@@ -378,23 +263,23 @@ export class CallbackServer implements MediaPublisher {
     return this.#boundPort;
   }
 
-  async start(): Promise<boolean> {
+  async start(secretOverride?: string): Promise<boolean> {
     if (this.#server) return true;
+    const effectiveSecret = secretOverride?.trim() || this.#options.secretOverride?.trim();
     const cfg =
       this.#options.config !== undefined
         ? this.#options.config
-        : loadCallbackConfig(this.#options.configPath);
+        : loadCallbackConfig(this.#options.configPath, effectiveSecret);
     if (!cfg || !cfg.enabled || !cfg.publicBaseUrl) {
       return false;
     }
     this.#config = {
       ...cfg,
       publicBaseUrl: cfg.publicBaseUrl.replace(/\/+$/, ""),
-      secret: cfg.secret || randomBytes(32).toString("hex"),
+      secret: cfg.secret || effectiveSecret || randomBytes(32).toString("hex"),
     };
     this.#loadStudioSessionsSync();
-    this.#loadGalleryBundlesSync();
-    this.#loadReportsSync();
+    this.#mediaStore.loadSync();
 
     const server = createServer((req, res) => {
       void this.#handleRequest(req, res).catch((error) => {
@@ -432,16 +317,17 @@ export class CallbackServer implements MediaPublisher {
   }
 
   async stop(): Promise<void> {
-    await this.#persistChain.drain().catch(() => {});
+    await Promise.all([
+      this.#persistChain.drain().catch(() => {}),
+      this.#mediaStore.flush().catch(() => {}),
+    ]);
     const current = this.#server;
     this.#server = null;
     this.#boundPort = null;
     this.#actions.clear();
     this.#groups.clear();
-    this.#publishedFileCache.clear();
+    this.#mediaStore.clear();
     this.#studioSessions.clear();
-    this.#galleryBundles.clear();
-    this.#reports.clear();
     if (!current) return;
     current.closeIdleConnections?.();
     await new Promise<void>((resolve) => {
@@ -449,179 +335,33 @@ export class CallbackServer implements MediaPublisher {
     });
   }
 
-  /**
-   * Copy a local raster image into the centralized `shared-media/` store and
-   * return an unguessable public HTTPS URL (`<publicBaseUrl>/media/<hex>.<ext>`).
-   * Survives plugin reloads/restarts; strictly blocks non-raster formats (e.g. SVG/HTML).
-   */
-  async publishFile(localPath: string): Promise<PublishedMedia | null> {
-    if (!this.active || !localPath.trim()) return null;
-    const ext = extname(localPath).toLowerCase();
-    const contentType = IMAGE_MIME_BY_EXT[ext];
-    if (!contentType) return null;
-
-    let fileStat;
-    try {
-      fileStat = await stat(localPath);
-    } catch {
-      return null;
-    }
-    if (!fileStat.isFile() || fileStat.size <= 0 || fileStat.size > MAX_MEDIA_BYTES) {
-      return null;
-    }
-
-    const cacheKey = `${localPath}:${fileStat.size}:${Math.trunc(fileStat.mtimeMs)}`;
-    const cached = this.#publishedFileCache.get(cacheKey);
-    if (cached && cached.expiresAt > this.#now() + 60_000 && existsSync(join(this.#mediaDir, cached.filename))) {
-      return cached;
-    }
-
-    let bytes: Buffer;
-    try {
-      bytes = await readFile(localPath);
-    } catch {
-      return null;
-    }
-    const published = await this.#storeMediaBuffer(bytes, ext, contentType);
-    if (published) {
-      if (this.#publishedFileCache.size >= 200) {
-        const oldestKey = this.#publishedFileCache.keys().next().value;
-        if (oldestKey) this.#publishedFileCache.delete(oldestKey);
-      }
-      this.#publishedFileCache.set(cacheKey, published);
-    }
-    return published;
+  publishFile(localPath: string): Promise<PublishedMedia | null> {
+    return this.#mediaStore.publishFile(localPath);
   }
 
-  /** Decode a `data:image/<raster>;base64,...` URI into centralized `shared-media/` hosting. */
-  async publishDataUri(dataUri: string): Promise<PublishedMedia | null> {
-    if (!this.active) return null;
-    const match = DATA_IMAGE_URI_RE.exec(dataUri.trim());
-    if (!match) return null;
-    const subtype = match[1]!.toLowerCase();
-    const ext = EXT_BY_DATA_SUBTYPE[subtype];
-    const contentType = ext ? IMAGE_MIME_BY_EXT[ext] : undefined;
-    if (!ext || !contentType) return null;
-    const bytes = Buffer.from(match[2]!.replace(/\s+/g, ""), "base64");
-    if (bytes.byteLength === 0 || bytes.byteLength > MAX_MEDIA_BYTES) return null;
-    return this.#storeMediaBuffer(bytes, ext, contentType);
+  publishDataUri(dataUri: string): Promise<PublishedMedia | null> {
+    return this.#mediaStore.publishDataUri(dataUri);
   }
 
-  /**
-   * Package one or more local files into a standards-compliant `.zip` archive inside
-   * `shared-media/` and return an unguessable public download URL
-   * (`<publicBaseUrl>/media/<hex>.zip`, served with `Content-Disposition: attachment`).
-   */
-  async publishArchive(
+  publishArchive(
     files: readonly (string | ArchiveFileSource)[],
     options?: { name?: string },
   ): Promise<PublishedArchive | null> {
-    if (!this.active || !files.length) return null;
-    const baseUrl = this.publicBaseUrl;
-    if (!baseUrl) return null;
-
-    const entries: Array<{ name: string; data: Buffer; mtime?: Date }> = [];
-    let totalRawBytes = 0;
-
-    for (const item of files.slice(0, MAX_ARCHIVE_FILES)) {
-      const localPath = typeof item === "string" ? item.trim() : item.localPath.trim();
-      if (!localPath) continue;
-      const ext = extname(localPath).toLowerCase();
-      if (!ARCHIVABLE_FILE_EXTS.has(ext)) continue;
-      const info = await stat(localPath).catch(() => null);
-      if (!info || !info.isFile() || info.size <= 0) continue;
-      if (totalRawBytes + info.size > MAX_ARCHIVE_BYTES) break;
-      const bytes = await readFile(localPath).catch(() => null);
-      if (!bytes || bytes.byteLength === 0) continue;
-      totalRawBytes += bytes.byteLength;
-      const rawEntryName =
-        typeof item === "string" ? basename(localPath) : (item.entryName?.trim() || basename(localPath));
-      entries.push({
-        name: sanitizeZipEntryName(rawEntryName, `file-${entries.length + 1}${ext}`),
-        data: bytes,
-        mtime: info.mtime,
-      });
-    }
-
-    if (entries.length === 0) return null;
-
-    const zipBytes = buildZipBuffer(entries);
-    if (zipBytes.byteLength === 0 || zipBytes.byteLength > MAX_ARCHIVE_BYTES) return null;
-
-    const rawLabel = [
-      ...(options?.name ?? "bundle")
-        .replace(/\.zip$/i, "")
-        .replace(/[\\/\0\r\n"<>|:*?]+/g, "-")
-        .replace(/\s+/g, "-")
-        .replace(/^-+|-+$/g, ""),
-    ]
-      .slice(0, 64)
-      .join("");
-    const downloadName = `${rawLabel || "bundle"}.zip`;
-
-    await mkdir(this.#mediaDir, { recursive: true, mode: 0o700 });
-    const id = randomBytes(16).toString("hex");
-    const filename = `${id}.zip`;
-    await writeFile(join(this.#mediaDir, filename), zipBytes, { mode: 0o600 });
-    await writeFile(join(this.#mediaDir, `${filename}.name`), downloadName, { encoding: "utf8", mode: 0o600 }).catch(
-      () => {},
-    );
-    void this.#pruneMediaStore().catch(() => {});
-
-    return {
-      id,
-      filename,
-      downloadName,
-      url: `${baseUrl}/media/${filename}`,
-      contentType: "application/zip",
-      size: zipBytes.byteLength,
-      fileCount: entries.length,
-      expiresAt: this.#now() + this.#mediaTtlMs,
-    };
+    return this.#mediaStore.publishArchive(files, options);
   }
 
-  async #storeMediaBuffer(bytes: Buffer, ext: string, contentType: string): Promise<PublishedMedia | null> {
-    const baseUrl = this.publicBaseUrl;
-    if (!baseUrl) return null;
-    await mkdir(this.#mediaDir, { recursive: true, mode: 0o700 });
-    const id = randomBytes(16).toString("hex");
-    const filename = `${id}${ext}`;
-    const dest = join(this.#mediaDir, filename);
-    await writeFile(dest, bytes, { mode: 0o600 });
-    void this.#pruneMediaStore().catch(() => {});
-    return {
-      id,
-      filename,
-      url: `${baseUrl}/media/${filename}`,
-      contentType,
-      size: bytes.byteLength,
-      expiresAt: this.#now() + this.#mediaTtlMs,
-    };
+  publishReport(
+    html: string,
+    options?: { title?: string; slug?: string; ttlMs?: number },
+  ): Promise<PublishedReport | null> {
+    return this.#mediaStore.publishReport(html, options);
   }
 
-  async #pruneMediaStore(): Promise<void> {
-    const names = await readdir(this.#mediaDir).catch(() => [] as string[]);
-    const now = this.#now();
-    const valid: Array<{ path: string; mtimeMs: number }> = [];
-    for (const name of names) {
-      if (!SAFE_MEDIA_FILENAME_RE.test(name)) continue;
-      const full = join(this.#mediaDir, name);
-      const info = await stat(full).catch(() => null);
-      if (!info || !info.isFile()) continue;
-      if (info.mtimeMs + this.#mediaTtlMs <= now) {
-        await unlink(full).catch(() => {});
-        if (name.endsWith(".zip")) await unlink(`${full}.name`).catch(() => {});
-        continue;
-      }
-      valid.push({ path: full, mtimeMs: info.mtimeMs });
-    }
-    if (valid.length > MAX_MEDIA_FILES) {
-      valid.sort((a, b) => a.mtimeMs - b.mtimeMs);
-      for (const old of valid.slice(0, valid.length - MAX_MEDIA_FILES)) {
-        await unlink(old.path).catch(() => {});
-        if (old.path.endsWith(".zip")) await unlink(`${old.path}.name`).catch(() => {});
-      }
-    }
+  registerGalleryBundle(
+    spec: GalleryBundleSpec,
+    ttlMs?: number,
+  ): { id: string; url: string; expiresAt: number } | null {
+    return this.#mediaStore.registerGalleryBundle(spec, ttlMs);
   }
 
   createGroupId(): string {
@@ -647,19 +387,9 @@ export class CallbackServer implements MediaPublisher {
 
     const token = randomBytes(16).toString("hex");
     const expiresAt = now + ttlMs;
-    this.#studioSessions.set(token, {
-      ...spec,
-      token,
-      createdAt: now,
-      expiresAt,
-      runCount: 0,
-    });
+    this.#studioSessions.set(token, { ...spec, token, createdAt: now, expiresAt, runCount: 0 });
     void this.#persistStudioSessions().catch(() => {});
-    return {
-      token,
-      url: `${baseUrl}/studio/${token}`,
-      expiresAt,
-    };
+    return { token, url: `${baseUrl}/studio/${token}`, expiresAt };
   }
 
   #studioSessionsPath(): string {
@@ -688,149 +418,6 @@ export class CallbackServer implements MediaPublisher {
       const now = this.#now();
       const list = [...this.#studioSessions.values()].filter((s) => s.expiresAt > now).slice(-MAX_STUDIO_SESSIONS);
       await atomicWrite(this.#studioSessionsPath(), list);
-    });
-  }
-
-  /** Publish a sanitized single-file HTML report directly via the built-in gateway (`/report/<id>`). */
-  async publishReport(
-    html: string,
-    options?: { title?: string; slug?: string; ttlMs?: number },
-  ): Promise<PublishedReport | null> {
-    const baseUrl = this.publicBaseUrl;
-    if (!baseUrl || !html.trim()) return null;
-    const reportsDir = join(this.#mediaDir, "reports");
-    await mkdir(reportsDir, { recursive: true, mode: 0o700 });
-
-    const now = this.#now();
-    for (const [key, item] of this.#reports) {
-      if (item.expiresAt <= now) {
-        this.#reports.delete(key);
-        await unlink(join(reportsDir, item.filename)).catch(() => {});
-      }
-    }
-    if (this.#reports.size >= MAX_GALLERY_BUNDLES) {
-      const oldest = this.#reports.keys().next().value;
-      if (oldest) {
-        const old = this.#reports.get(oldest);
-        this.#reports.delete(oldest);
-        if (old) await unlink(join(reportsDir, old.filename)).catch(() => {});
-      }
-    }
-
-    const id = randomBytes(12).toString("hex");
-    const filename = `${id}.html`;
-    const expiresAt = now + (options?.ttlMs ?? this.#mediaTtlMs);
-    const title = options?.title?.trim() || "报告";
-    await writeFile(join(reportsDir, filename), html, { encoding: "utf8", mode: 0o600 });
-    this.#reports.set(id, { id, title, filename, expiresAt });
-    await this.#persistReports().catch(() => {});
-    return {
-      id,
-      title,
-      url: `${baseUrl}/report/${id}`,
-      expiresAt,
-    };
-  }
-
-  #reportsMetaPath(): string {
-    return join(this.#mediaDir, "report-bundles.json");
-  }
-
-  #loadReportsSync(): void {
-    const file = this.#reportsMetaPath();
-    if (!existsSync(file)) return;
-    try {
-      const parsed = JSON.parse(readFileSync(file, "utf8")) as Array<{
-        id: string;
-        title: string;
-        filename: string;
-        expiresAt: number;
-      }>;
-      if (!Array.isArray(parsed)) return;
-      const now = this.#now();
-      for (const item of parsed) {
-        if (item && typeof item.id === "string" && typeof item.filename === "string" && item.expiresAt > now) {
-          this.#reports.set(item.id, item);
-        }
-      }
-    } catch {
-      // ignore corrupted metadata
-    }
-  }
-
-  async #persistReports(): Promise<void> {
-    const now = this.#now();
-    const list = [...this.#reports.values()].filter((r) => r.expiresAt > now).slice(-MAX_GALLERY_BUNDLES);
-    await this.#persistChain.run(async () => {
-      await atomicWrite(this.#reportsMetaPath(), list);
-    });
-  }
-
-  /** Register a persistent interactive Gallery preview page (`/gallery/<id>`) for generated images. */
-  registerGalleryBundle(
-    spec: GalleryBundleSpec,
-    ttlMs = this.#mediaTtlMs,
-  ): { id: string; url: string; expiresAt: number } | null {
-    const baseUrl = this.publicBaseUrl;
-    if (!baseUrl || !spec.images.length) return null;
-
-    const now = this.#now();
-    for (const [key, existing] of this.#galleryBundles) {
-      if (existing.expiresAt <= now) this.#galleryBundles.delete(key);
-    }
-    if (this.#galleryBundles.size >= MAX_GALLERY_BUNDLES) {
-      const oldest = this.#galleryBundles.keys().next().value;
-      if (oldest) this.#galleryBundles.delete(oldest);
-    }
-
-    const id = randomBytes(12).toString("hex");
-    const expiresAt = now + ttlMs;
-    this.#galleryBundles.set(id, {
-      ...spec,
-      id,
-      createdAt: now,
-      expiresAt,
-    });
-    void this.#persistGalleryBundles().catch(() => {});
-    return {
-      id,
-      url: `${baseUrl}/gallery/${id}`,
-      expiresAt,
-    };
-  }
-
-  #galleryBundlesPath(): string {
-    return join(this.#mediaDir, "gallery-bundles.json");
-  }
-
-  #loadGalleryBundlesSync(): void {
-    const file = this.#galleryBundlesPath();
-    if (!existsSync(file)) return;
-    try {
-      const parsed = JSON.parse(readFileSync(file, "utf8")) as GalleryBundleRecord[];
-      if (!Array.isArray(parsed)) return;
-      const now = this.#now();
-      for (const item of parsed) {
-        if (
-          item &&
-          typeof item.id === "string" &&
-          Array.isArray(item.images) &&
-          typeof item.expiresAt === "number" &&
-          item.expiresAt > now
-        ) {
-          this.#galleryBundles.set(item.id, item);
-        }
-      }
-    } catch {
-      // ignore corrupted gallery metadata file
-    }
-  }
-
-  async #persistGalleryBundles(): Promise<void> {
-    await this.#persistChain.run(async () => {
-      const now = this.#now();
-      const list = [...this.#galleryBundles.values()].filter((g) => g.expiresAt > now).slice(-MAX_GALLERY_BUNDLES);
-      await atomicWrite(this.#galleryBundlesPath(), list);
     });
   }
 
@@ -869,11 +456,7 @@ export class CallbackServer implements MediaPublisher {
     members.add(id);
 
     const sig = this.#sign(id, secret);
-    return {
-      id,
-      callbackUrl: url,
-      extra: JSON.stringify({ v: 1, id, s: sig }),
-    };
+    return { id, callbackUrl: url, extra: JSON.stringify({ v: 1, id, s: sig }) };
   }
 
   /** Bind the platform `msg_id` (`yachMid`) to every button in the group after card delivery. */
@@ -931,9 +514,7 @@ export class CallbackServer implements MediaPublisher {
   #pruneExpired(): void {
     const now = this.#now();
     for (const [id, entry] of this.#actions) {
-      if (entry.expiresAt <= now) {
-        this.#deleteAction(id);
-      }
+      if (entry.expiresAt <= now) this.#deleteAction(id);
     }
   }
 
@@ -944,297 +525,152 @@ export class CallbackServer implements MediaPublisher {
 
     if (method === "GET" && (pathname === "/healthz" || pathname.endsWith("/healthz"))) {
       this.#pruneExpired();
-      sendJson(res, 200, {
-        ok: true,
-        service: "paseo-bot-callback",
-        activeActions: this.#actions.size,
-      });
+      sendJson(res, 200, { ok: true, service: "paseo-bot-callback", activeActions: this.#actions.size });
       return;
     }
 
-    // Centralized ephemeral raster image & zip archive hosting (`GET|HEAD /media/<hex>.<ext>` or `/p/paseo-bot/media/<hex>.<ext>`)
-    const mediaMatch = /(?:^|\/)media\/([a-f0-9]{24,64}\.(?:png|jpe?g|webp|gif|bmp|zip))$/i.exec(pathname);
-    if ((method === "GET" || method === "HEAD") && mediaMatch) {
-      const filename = mediaMatch[1]!;
-      const ext = extname(filename).toLowerCase();
-      const contentType = SERVABLE_MEDIA_MIME_BY_EXT[ext];
-      if (!SAFE_MEDIA_FILENAME_RE.test(filename) || !contentType) {
-        sendJson(res, 404, { code: 404, msg: "not found" });
-        return;
-      }
-      const fullPath = join(this.#mediaDir, filename);
-      const info = await stat(fullPath).catch(() => null);
-      if (!info || !info.isFile()) {
-        sendJson(res, 404, { code: 404, msg: "not found" });
-        return;
-      }
-      if (info.mtimeMs + this.#mediaTtlMs <= this.#now()) {
-        await unlink(fullPath).catch(() => {});
-        if (ext === ".zip") await unlink(`${fullPath}.name`).catch(() => {});
-        sendJson(res, 404, { code: 404, msg: "expired" });
-        return;
-      }
-      const headers: Record<string, string | number> = {
-        "Content-Type": contentType,
-        "Content-Length": info.size,
-        "Cache-Control": "public, max-age=86400",
-        "X-Content-Type-Options": "nosniff",
-        "Content-Security-Policy": ext === ".zip" ? "default-src 'none'" : "default-src 'none'; img-src 'self'",
-        "Referrer-Policy": "no-referrer",
-      };
-      if (ext === ".zip") {
-        const storedName = (await readFile(`${fullPath}.name`, "utf8").catch(() => "")).trim();
-        const dlName = (storedName || filename).replace(/[\r\n"\\]/g, "_");
-        const asciiName = dlName.replace(/[^\x20-\x7e]/g, "_") || filename;
-        headers["Content-Disposition"] = `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(dlName)}`;
-      } else if (reqUrl.searchParams.get("download") === "1") {
-        const rawName = (reqUrl.searchParams.get("name") || "").trim();
-        const safeName = [...rawName.replace(/[\r\n"\\/]/g, "_")].slice(0, 120).join("") || filename;
-        const withExt = safeName.toLowerCase().endsWith(ext) ? safeName : `${safeName}${ext}`;
-        const asciiName = withExt.replace(/[^\x20-\x7e]/g, "_") || filename;
-        headers["Content-Disposition"] = `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(withExt)}`;
-      }
-      if (method === "HEAD") {
-        res.writeHead(200, headers);
-        res.end();
-        return;
-      }
-      const bytes = await readFile(fullPath).catch(() => null);
-      if (!bytes) {
-        sendJson(res, 404, { code: 404, msg: "not found" });
-        return;
-      }
-      res.writeHead(200, { ...headers, "Content-Length": bytes.byteLength });
-      res.end(bytes);
+    if (await this.#mediaStore.handleRequest(method, reqUrl, pathname, res)) {
       return;
     }
 
-    // Built-in single-file HTML report viewer: GET|HEAD /report/<id>
-    const reportMatch = /(?:^|\/)report\/([a-f0-9]{16,64})$/i.exec(pathname);
-    if (reportMatch && (method === "GET" || method === "HEAD")) {
-      const reportId = reportMatch[1]!;
-      const meta = this.#reports.get(reportId);
-      const reportPath = meta ? join(this.#mediaDir, "reports", meta.filename) : null;
-      if (!meta || meta.expiresAt <= this.#now() || !reportPath || !existsSync(reportPath)) {
-        if (meta) this.#reports.delete(reportId);
-        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
-        res.end("报告链接已过期或不存在。");
-        return;
-      }
-      const html = await readFile(reportPath, "utf8").catch(() => null);
-      if (!html) {
-        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
-        res.end("报告文件不存在。");
-        return;
-      }
-      const headers: Record<string, string> = {
-        "Content-Type": "text/html; charset=utf-8",
-        "Content-Length": String(Buffer.byteLength(html, "utf8")),
-        "Cache-Control": "no-store",
-        "X-Content-Type-Options": "nosniff",
-        "Referrer-Policy": "no-referrer",
-        "X-Frame-Options": "SAMEORIGIN",
-      };
-      res.writeHead(200, headers);
-      if (method === "HEAD") res.end();
-      else res.end(html);
-      return;
-    }
-
-    // Interactive Image Gallery preview page (`GET|HEAD /gallery/<id>`)
-    const galleryMatch = /(?:^|\/)gallery\/([a-f0-9]{16,64})$/i.exec(pathname);
-    if ((method === "GET" || method === "HEAD") && galleryMatch) {
-      const id = galleryMatch[1]!;
-      const bundle = this.#galleryBundles.get(id);
-      if (!bundle || bundle.expiresAt <= this.#now()) {
-        if (bundle) this.#galleryBundles.delete(id);
-        if (method === "HEAD") {
-          res.writeHead(404, { "Content-Type": "text/html; charset=utf-8" });
-          res.end();
-        } else {
-          sendHtml(res, 404, renderGalleryExpiredHtml());
-        }
-        return;
-      }
-      const html = renderImageGalleryHtml(bundle);
-      if (method === "HEAD") {
-        res.writeHead(200, {
-          "Content-Type": "text/html; charset=utf-8",
-          "Content-Length": Buffer.byteLength(html, "utf8"),
-          "Cache-Control": "no-store",
-          "X-Content-Type-Options": "nosniff",
-          "Referrer-Policy": "no-referrer",
-        });
-        res.end();
-      } else {
-        sendHtml(res, 200, html);
-      }
-      return;
-    }
-
-    // Interactive sidebar Image Studio routes:
-    //   GET  /studio/<token>                 (render Porcelain Light reference-upload & prompt form)
-    //   POST /studio/<token>/generate        (submit reference images + prompt → 202 { jobId })
-    //   GET  /studio/<token>/jobs/<jobId>    (poll generation status & preview/zip URLs)
-    const studioMatch = /(?:^|\/)studio\/([a-f0-9]{24,64})(?:\/(generate|jobs\/([a-zA-Z0-9_-]{6,64})))?$/i.exec(pathname);
+    const studioMatch = STUDIO_ROUTE_RE.exec(pathname);
     if (studioMatch) {
-      const token = studioMatch[1]!;
-      const subRoute = studioMatch[2] || "";
-      const jobId = studioMatch[3] || "";
-      const session = this.#studioSessions.get(token);
-      if (!session || session.expiresAt <= this.#now()) {
-        if (session) this.#studioSessions.delete(token);
-        if (method === "GET" && !subRoute) {
-          sendHtml(res, 404, renderStudioExpiredHtml());
-        } else {
-          sendJson(res, 404, { error: "生图工作台会话已过期，请在群聊中重新发送 /生图 获取新卡片。" });
-        }
-        return;
-      }
-
-      if ((method === "GET" || method === "HEAD") && !subRoute) {
-        const html = renderImageStudioHtml(session);
-        if (method === "HEAD") {
-          res.writeHead(200, {
-            "Content-Type": "text/html; charset=utf-8",
-            "Content-Length": Buffer.byteLength(html, "utf8"),
-            "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff",
-            "Referrer-Policy": "no-referrer",
-          });
-          res.end();
-        } else {
-          sendHtml(res, 200, html);
-        }
-        return;
-      }
-
-      if (method === "GET" && subRoute.startsWith("jobs/") && jobId) {
-        if (!this.#options.onStudioJobStatus) {
-          sendJson(res, 503, { error: "生图状态查询服务未就绪。" });
-          return;
-        }
-        const snap = await this.#options.onStudioJobStatus(session, jobId);
-        if (!snap) {
-          sendJson(res, 404, { error: "未找到对应的生图任务。" });
-          return;
-        }
-        sendJson(res, 200, snap);
-        return;
-      }
-
-      if (method === "POST" && subRoute === "generate") {
-        if (!this.#options.onStudioGenerate) {
-          sendJson(res, 503, { error: "生图服务未就绪。" });
-          return;
-        }
-        if (session.runCount >= MAX_STUDIO_RUNS_PER_SESSION) {
-          sendJson(res, 429, { error: "当前工作台链接已达最大生成次数上限，请在群聊重新发送 /生图 获取新链接。" });
-          return;
-        }
-        let rawStudioBody: string;
-        try {
-          rawStudioBody = await readJsonBody(req, MAX_STUDIO_BODY_BYTES);
-        } catch (error) {
-          if (error instanceof PayloadTooLargeError) {
-            sendJson(res, 413, { error: "参考图总大小超过 32 MB 限制，请减少张数或压缩后再试。" });
-            return;
-          }
-          sendJson(res, 400, { error: "请求体读取失败。" });
-          return;
-        }
-
-        const studioInputSchema = z.object({
-          prompt: z.string().trim().min(1).max(2_000),
-          count: z.number().int().min(1).max(4).default(1),
-          aspectRatio: z.enum(["1:1", "16:9", "9:16", "4:3", "3:4", "2:1"]).default("16:9"),
-          bundleName: z.string().trim().max(48).optional(),
-          visibleInPaseo: z.boolean().default(true),
-          references: z
-            .array(
-              z.object({
-                name: z.string().trim().min(1).max(120),
-                dataUri: z.string().trim().min(20).max(16 * 1024 * 1024),
-              }),
-            )
-            .max(4)
-            .default([]),
-        });
-        let parsedInput: z.output<typeof studioInputSchema>;
-        try {
-          const rawJson = JSON.parse(rawStudioBody || "{}");
-          const check = studioInputSchema.safeParse(rawJson);
-          if (!check.success) {
-            sendJson(res, 400, { error: "参数校验失败：请填写有效的画面描述与参考图格式。" });
-            return;
-          }
-          parsedInput = check.data;
-        } catch {
-          sendJson(res, 400, { error: "JSON 格式无效。" });
-          return;
-        }
-        for (const ref of parsedInput.references) {
-          if (!DATA_IMAGE_URI_RE.test(ref.dataUri)) {
-            sendJson(res, 400, { error: `参考图格式不受支持（仅允许 PNG/JPG/WebP/GIF）：${ref.name}` });
-            return;
-          }
-        }
-
-        session.runCount += 1;
-        void this.#persistStudioSessions().catch(() => {});
-        try {
-          const started = await this.#options.onStudioGenerate(session, parsedInput);
-          sendJson(res, 202, started);
-        } catch (error) {
-          sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) });
-        }
-        return;
-      }
-
-      sendJson(res, 405, { error: "method not allowed" });
+      await this.#handleStudioRequest(method, req, res, studioMatch[1]!, studioMatch[2] || "", studioMatch[3] || "");
       return;
     }
 
-    // Event-driven inbound webhooks (`POST /webhook/:hookId` or `/p/paseo-bot/webhook/:hookId`)
-    const webhookMatch = /(?:^|\/)webhook\/([a-zA-Z0-9_-]{4,64})$/.exec(pathname);
+    const webhookMatch = WEBHOOK_ROUTE_RE.exec(pathname);
     if (method === "POST" && webhookMatch && this.#options.onWebhook) {
-      let rawWebhookBody: string;
+      await this.#handleWebhookRequest(req, res, webhookMatch[1]!);
+      return;
+    }
+
+    if (method === "POST" && (pathname === "/yach/action" || pathname.endsWith("/yach/action"))) {
+      await this.#handleYachActionRequest(req, res);
+      return;
+    }
+
+    sendJson(res, 404, { code: 404, msg: "not found" });
+  }
+
+  async #handleStudioRequest(
+    method: string,
+    req: IncomingMessage,
+    res: ServerResponse,
+    token: string,
+    subRoute: string,
+    jobId: string,
+  ): Promise<void> {
+    const session = this.#studioSessions.get(token);
+    if (!session || session.expiresAt <= this.#now()) {
+      if (session) this.#studioSessions.delete(token);
+      if (method === "GET" && !subRoute) {
+        sendHtmlResponse(res, 404, renderStudioExpiredHtml());
+      } else {
+        sendJson(res, 404, { error: "生图工作台会话已过期，请在群聊中重新发送 /生图 获取新卡片。" });
+      }
+      return;
+    }
+
+    if ((method === "GET" || method === "HEAD") && !subRoute) {
+      const html = renderImageStudioHtml(session);
+      if (method === "HEAD") sendHtmlHeadResponse(res, html);
+      else sendHtmlResponse(res, 200, html);
+      return;
+    }
+
+    if (method === "GET" && subRoute.startsWith("jobs/") && jobId) {
+      if (!this.#options.onStudioJobStatus) {
+        sendJson(res, 503, { error: "生图状态查询服务未就绪。" });
+        return;
+      }
+      const snap = await this.#options.onStudioJobStatus(session, jobId);
+      if (!snap) {
+        sendJson(res, 404, { error: "未找到对应的生图任务。" });
+        return;
+      }
+      sendJson(res, 200, snap);
+      return;
+    }
+
+    if (method === "POST" && subRoute === "generate") {
+      if (!this.#options.onStudioGenerate) {
+        sendJson(res, 503, { error: "生图服务未就绪。" });
+        return;
+      }
+      if (session.runCount >= MAX_STUDIO_RUNS_PER_SESSION) {
+        sendJson(res, 429, { error: "当前工作台链接已达最大生成次数上限，请在群聊重新发送 /生图 获取新链接。" });
+        return;
+      }
+      const rawStudioBody = await readBodyOrReply(
+        req,
+        res,
+        MAX_STUDIO_BODY_BYTES,
+        { error: "参考图总大小超过 32 MB 限制，请减少张数或压缩后再试。" },
+        { error: "请求体读取失败。" },
+      );
+      if (rawStudioBody === null) return;
+
+      let parsedInput: z.output<typeof studioInputSchema>;
       try {
-        rawWebhookBody = await readJsonBody(req);
-      } catch (error) {
-        if (error instanceof PayloadTooLargeError) {
-          sendJson(res, 413, { ok: false, error: "payload too large" });
+        const check = studioInputSchema.safeParse(JSON.parse(rawStudioBody || "{}"));
+        if (!check.success) {
+          sendJson(res, 400, { error: "参数校验失败：请填写有效的画面描述与参考图格式。" });
           return;
         }
-        sendJson(res, 400, { ok: false, error: "bad body" });
+        parsedInput = check.data;
+      } catch {
+        sendJson(res, 400, { error: "JSON 格式无效。" });
         return;
       }
+      for (const ref of parsedInput.references) {
+        if (!DATA_IMAGE_URI_RE.test(ref.dataUri)) {
+          sendJson(res, 400, { error: `参考图格式不受支持（仅允许 PNG/JPG/WebP/GIF）：${ref.name}` });
+          return;
+        }
+      }
+
+      session.runCount += 1;
+      void this.#persistStudioSessions().catch(() => {});
       try {
-        const result = await this.#options.onWebhook(webhookMatch[1]!, rawWebhookBody, req.headers);
-        sendJson(res, result.status, result.body);
+        const started = await this.#options.onStudioGenerate(session, parsedInput);
+        sendJson(res, 202, started);
       } catch (error) {
-        this.#log("error", `Webhook 处理异常：${error instanceof Error ? error.message : String(error)}`);
-        sendJson(res, 500, { ok: false, error: "internal error" });
+        sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) });
       }
       return;
     }
 
-    if (method !== "POST" || (pathname !== "/yach/action" && !pathname.endsWith("/yach/action"))) {
-      sendJson(res, 404, { code: 404, msg: "not found" });
-      return;
-    }
+    sendJson(res, 405, { error: "method not allowed" });
+  }
 
-    let rawBody: string;
+  async #handleWebhookRequest(req: IncomingMessage, res: ServerResponse, hookId: string): Promise<void> {
+    const rawWebhookBody = await readBodyOrReply(
+      req,
+      res,
+      MAX_BODY_BYTES,
+      { ok: false, error: "payload too large" },
+      { ok: false, error: "bad body" },
+    );
+    if (rawWebhookBody === null) return;
     try {
-      rawBody = await readJsonBody(req);
+      const result = await this.#options.onWebhook!(hookId, rawWebhookBody, req.headers);
+      sendJson(res, result.status, result.body);
     } catch (error) {
-      if (error instanceof PayloadTooLargeError) {
-        sendJson(res, 413, { code: 413, msg: "payload too large" });
-        return;
-      }
-      sendJson(res, 400, { code: 400, msg: "bad body" });
-      return;
+      this.#log("error", `Webhook 处理异常：${error instanceof Error ? error.message : String(error)}`);
+      sendJson(res, 500, { ok: false, error: "internal error" });
     }
+  }
+
+  async #handleYachActionRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const rawBody = await readBodyOrReply(
+      req,
+      res,
+      MAX_BODY_BYTES,
+      { code: 413, msg: "payload too large" },
+      { code: 400, msg: "bad body" },
+    );
+    if (rawBody === null) return;
 
     let body: {
       element?: Record<string, unknown>;

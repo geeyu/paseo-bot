@@ -56,6 +56,10 @@ export interface LarkChannelLike {
 
 export interface FeishuAdapterDeps {
   createChannel?: (opts: { appId: string; appSecret: string; domain: "feishu" | "lark" }) => Promise<LarkChannelLike>;
+  /** Minimum interval (ms) between coalesced CardKit `streamContent` updates. Defaults to 220ms. */
+  streamMinIntervalMs?: number;
+  /** Clock hook for deterministic throttling tests. Defaults to `Date.now`. */
+  now?: () => number;
 }
 
 type LarkChannelPkg = typeof import("@larksuite/channel");
@@ -64,6 +68,7 @@ type LarkNodeSdkPkg = typeof import("@larksuiteoapi/node-sdk");
 const MAX_CHUNK_CHARS = 4_000;
 const SEEN_CAP = 1_000;
 const PROGRESS_PLACEHOLDER = "⏳ 正在处理…";
+const DEFAULT_STREAM_MIN_INTERVAL_MS = 220;
 
 const stateSchema = z
   .object({
@@ -102,6 +107,11 @@ interface ActiveStream {
   threadId?: string;
   sequence: number;
   writeChain: WriteChain;
+  lastPushAt: number | null;
+  pendingText: string | null;
+  flushTimer: ReturnType<typeof setTimeout> | null;
+  minIntervalMs: number;
+  closed: boolean;
 }
 
 export class FeishuAdapter implements ChannelAdapter {
@@ -120,6 +130,8 @@ export class FeishuAdapter implements ChannelAdapter {
 
   private readonly ctx: AdapterContext<FeishuConnection>;
   private readonly createChannelImpl: NonNullable<FeishuAdapterDeps["createChannel"]>;
+  private readonly streamMinIntervalMs: number;
+  private readonly nowImpl: () => number;
   private readonly statePath: string;
   private readonly writeChain = new WriteChain();
   private readonly seen = createPersistentDeduper(SEEN_CAP);
@@ -132,6 +144,8 @@ export class FeishuAdapter implements ChannelAdapter {
   constructor(ctx: AdapterContext<FeishuConnection>, deps?: FeishuAdapterDeps) {
     this.ctx = ctx;
     this.createChannelImpl = deps?.createChannel ?? defaultCreateChannel;
+    this.streamMinIntervalMs = Math.max(0, deps?.streamMinIntervalMs ?? DEFAULT_STREAM_MIN_INTERVAL_MS);
+    this.nowImpl = deps?.now ?? Date.now;
     this.statePath = join(ctx.dataDir, "feishu-state.json");
   }
 
@@ -188,6 +202,7 @@ export class FeishuAdapter implements ChannelAdapter {
       await this.stop().catch(() => {});
       throw error;
     }
+    this.ctx.onReady?.();
   }
 
   async stop(): Promise<void> {
@@ -198,6 +213,10 @@ export class FeishuAdapter implements ChannelAdapter {
     }
     const current = this.lark;
     this.lark = null;
+    for (const active of this.streams.values()) {
+      active.closed = true;
+      this.clearStreamTimer(active);
+    }
     this.streams.clear();
     if (current) {
       await current.disconnect().catch(() => {});
@@ -333,14 +352,57 @@ export class FeishuAdapter implements ChannelAdapter {
     const sent = await channel.send(chatId, { cardId }, { replyInThread: Boolean(threadId) });
     this.rememberOwnMessage(sent.messageId);
     const streamId = `feishu:${cardId}`;
-    this.streams.set(streamId, { cardId, messageId: sent.messageId, chatId, threadId, sequence: 1, writeChain: new WriteChain() });
+    this.streams.set(streamId, {
+      cardId,
+      messageId: sent.messageId,
+      chatId,
+      threadId,
+      sequence: 1,
+      writeChain: new WriteChain(),
+      lastPushAt: null,
+      pendingText: null,
+      flushTimer: null,
+      minIntervalMs: this.streamMinIntervalMs,
+      closed: false,
+    });
     return { streamId };
+  }
+
+  private clearStreamTimer(active: ActiveStream): void {
+    if (active.flushTimer !== null) {
+      clearTimeout(active.flushTimer);
+      active.flushTimer = null;
+    }
+    active.pendingText = null;
+  }
+
+  private formatStreamPreview(accumulated: string): string {
+    return accumulated.length > MAX_CHUNK_CHARS ? `${accumulated.slice(0, MAX_CHUNK_CHARS - 1)}…` : accumulated;
+  }
+
+  private async flushPendingStream(streamId: string, active: ActiveStream): Promise<void> {
+    if (active.closed || this.stopped || this.streams.get(streamId) !== active) return;
+    const text = active.pendingText;
+    if (text === null) return;
+    active.pendingText = null;
+    active.lastPushAt = this.nowImpl();
+    const preview = this.formatStreamPreview(text);
+    try {
+      await active.writeChain.run(async () => {
+        if (active.closed || this.stopped || !this.lark) return;
+        active.sequence += 1;
+        await this.lark.updateCardById(active.cardId, buildCardJson(preview), active.sequence);
+      });
+    } catch (error) {
+      this.ctx.log("warn", `[feishu] 流式卡片刷新失败：${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   async streamAppend(streamId: string, text: string): Promise<void> {
     const active = this.streams.get(streamId);
-    if (!active) return;
+    if (!active || active.closed) return;
     await active.writeChain.run(async () => {
+      if (active.closed || this.stopped || !this.lark) return;
       active.sequence += 1;
       await this.requireChannel().updateCardById(active.cardId, buildCardJson(text), active.sequence);
     });
@@ -348,17 +410,39 @@ export class FeishuAdapter implements ChannelAdapter {
 
   async streamContent(streamId: string, _delta: string, accumulated: string): Promise<void> {
     const active = this.streams.get(streamId);
-    if (!active) return;
-    const preview = accumulated.length > MAX_CHUNK_CHARS ? `${accumulated.slice(0, MAX_CHUNK_CHARS - 1)}…` : accumulated;
-    await active.writeChain.run(async () => {
-      active.sequence += 1;
-      await this.requireChannel().updateCardById(active.cardId, buildCardJson(preview), active.sequence);
-    });
+    if (!active || active.closed) return;
+    const now = this.nowImpl();
+    const canPushNow = active.lastPushAt === null || now - active.lastPushAt >= active.minIntervalMs;
+
+    if (canPushNow) {
+      this.clearStreamTimer(active);
+      active.lastPushAt = now;
+      const preview = this.formatStreamPreview(accumulated);
+      await active.writeChain.run(async () => {
+        if (active.closed || this.stopped || !this.lark) return;
+        active.sequence += 1;
+        await this.requireChannel().updateCardById(active.cardId, buildCardJson(preview), active.sequence);
+      });
+      return;
+    }
+
+    active.pendingText = accumulated;
+    if (active.flushTimer === null) {
+      const waitMs = Math.max(1, active.minIntervalMs - (now - active.lastPushAt!));
+      const timer = setTimeout(() => {
+        if (active.flushTimer === timer) active.flushTimer = null;
+        void this.flushPendingStream(streamId, active);
+      }, waitMs);
+      timer.unref?.();
+      active.flushTimer = timer;
+    }
   }
 
   async streamFinish(streamId: string, text: string): Promise<{ messageId?: string }> {
     const active = this.streams.get(streamId);
     if (!active) return {};
+    active.closed = true;
+    this.clearStreamTimer(active);
     this.streams.delete(streamId);
     const { cleanedText, images } = extractMarkdownImages(text);
     await active.writeChain.run(async () => {
@@ -374,7 +458,10 @@ export class FeishuAdapter implements ChannelAdapter {
   async streamAbort(streamId: string): Promise<void> {
     const active = this.streams.get(streamId);
     this.streams.delete(streamId);
-    if (!active || !this.lark) return;
+    if (!active) return;
+    active.closed = true;
+    this.clearStreamTimer(active);
+    if (!this.lark) return;
     await active.writeChain
       .run(async () => {
         active.sequence += 1;

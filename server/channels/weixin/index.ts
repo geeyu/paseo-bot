@@ -23,6 +23,7 @@ import type {
 } from "../../../shared/model.ts";
 import { atomicWrite, readJson, sleep } from "../../files.ts";
 import { splitChunks } from "../../format/chunks.ts";
+import { formatPlainTextMarkdown } from "../../format/plain-markdown.ts";
 import { extractMarkdownImages, formatFallbackCardText, materializeExtractedImages } from "../card-renderer.ts";
 import { defaultConfigure, requireFields } from "../configure.ts";
 import type {
@@ -221,6 +222,7 @@ export class WeixinAdapter implements ChannelAdapter {
       throw toUserFacingError(error);
     }
     this.started = true;
+    this.ctx.onReady?.();
     this.monitorLoop = this.runMonitor(local.signal).catch(() => {
       // Every loop error was already reported through ctx.onError.
     });
@@ -304,7 +306,10 @@ export class WeixinAdapter implements ChannelAdapter {
         continue;
       }
       if (signal.aborted) return;
-      failures = 0;
+      if (failures > 0) {
+        failures = 0;
+        this.ctx.onReady?.();
+      }
       for (const raw of orderMessages(Array.isArray(response.msgs) ? response.msgs : [])) {
         if (signal.aborted) return;
         try {
@@ -511,7 +516,11 @@ export class WeixinAdapter implements ChannelAdapter {
     if (!toUserId) throw new UserFacingError("缺少发送目标（微信用户 ID）。");
     const rawText = outbound.text ?? "";
     const { cleanedText, images } = extractMarkdownImages(rawText);
-    const rendered = formatFallbackCardText(cleanedText || (images.length ? "" : rawText), outbound.card);
+    const bodyText = cleanedText || (images.length ? "" : rawText);
+    const rendered = formatPlainTextMarkdown(
+      formatFallbackCardText(bodyText, outbound.card),
+      { preserveCodeFences: true },
+    );
     const text = nonEmptyString(rendered);
     if (!text && images.length === 0) return {};
     signal.throwIfAborted();

@@ -175,6 +175,7 @@ export class QqAdapter implements ChannelAdapter {
         this.ctx.onError(error instanceof Error ? error : new Error(String(error)));
       }
     });
+    this.ctx.onReady?.();
   }
 
   async stop(): Promise<void> {

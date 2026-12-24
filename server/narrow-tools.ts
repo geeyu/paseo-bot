@@ -11,7 +11,7 @@ import { join, resolve } from "node:path";
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import type { BotDlpConfig } from "../shared/config.ts";
-import type { MediaPublisher } from "./callback-server.ts";
+import type { MediaPublisher } from "./media/publisher-types.ts";
 import { redactOutboundText } from "./dlp.ts";
 import { validateReportHtml, validateReportSlug } from "./tool-policy.ts";
 

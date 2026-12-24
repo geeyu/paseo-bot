@@ -178,16 +178,6 @@ function extractMemorySubpath(uri: string): string | null {
   }
 }
 
-const SHARED_FILE_LABELS: Record<string, { label: string; rank: number }> = {
-  "preferences/owner.md": { label: "Owner 长期偏好与红线", rank: 1 },
-  "preferences/ui-and-review.md": { label: "UI、交互与评审偏好", rank: 2 },
-  "preferences/writing-style.md": { label: "写作与汇报风格", rank: 3 },
-  "entities/local-toolchain.md": { label: "本机与远端工具链拓扑", rank: 1 },
-  "entities/paseo-ecosystem.md": { label: "Paseo 生态与插件事实", rank: 2 },
-  "experiences/engineering-lessons.md": { label: "跨仓工程排障教训台账", rank: 1 },
-  "experiences/owner-review-lessons.md": { label: "评审反馈与最佳实践", rank: 2 },
-};
-
 /** Clean raw Markdown markers and truncate on a natural word/CJK boundary with an ellipsis. */
 function cleanSearchSnippet(raw: string, maxLen = 200): string {
   const plain = raw
@@ -209,14 +199,54 @@ function cleanSearchSnippet(raw: string, maxLen = 200): string {
 }
 
 function labelForSharedNode(name: string, group: SharedMemoryNode["group"]): string {
-  const key = `${group}/${name.toLowerCase()}`;
-  if (SHARED_FILE_LABELS[key]) return SHARED_FILE_LABELS[key].label;
-  const base = name.replace(/\.md$/i, "");
-  const milestoneMatch = /^milestones-(\d{4}-\d{2})$/i.exec(base);
-  if (group === "events" && milestoneMatch) {
-    return `${milestoneMatch[1]} 关键演进里程碑`;
+  const base = name.replace(/\.md$/i, "").trim();
+  if (!base) return name;
+  if (name.toLowerCase() === "owner.md") {
+    return "Owner 偏好与规范";
   }
-  return base;
+  const milestoneMatch = /^milestones-(\d{4}-\d{2})$/i.exec(base);
+  if (milestoneMatch && (group === "events" || group === "other")) {
+    return `${milestoneMatch[1]} 里程碑`;
+  }
+  if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(base)) {
+    return base;
+  }
+  return base.replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim() || base;
+}
+
+function compareSharedNodes(a: SharedMemoryNode, b: SharedMemoryNode): number {
+  const ga = a.group === "other" ? 99 : SHARED_GROUP_RANK[a.group];
+  const gb = b.group === "other" ? 99 : SHARED_GROUP_RANK[b.group];
+  if (ga !== gb) return ga - gb;
+  if (a.group === "preferences") {
+    const aOwner = a.name.toLowerCase() === "owner.md" ? 0 : 1;
+    const bOwner = b.name.toLowerCase() === "owner.md" ? 0 : 1;
+    if (aOwner !== bOwner) return aOwner - bOwner;
+  }
+  return a.group === "events" ? b.name.localeCompare(a.name) : a.name.localeCompare(b.name);
+}
+
+/** Detect transient OpenViking connectivity / timeout / 5xx errors eligible for local Orama fallback. */
+export function isOpenVikingTransientError(error: unknown): boolean {
+  const candidates: unknown[] = [error];
+  if (error instanceof Error && "cause" in error && error.cause !== undefined) {
+    candidates.push(error.cause);
+  }
+  for (const item of candidates) {
+    if (isOpenVikingError(item)) {
+      if (item.code === "UNAVAILABLE" || item.code === "DEADLINE_EXCEEDED" || item.code === "INTERNAL") {
+        return true;
+      }
+      if (typeof item.statusCode === "number") {
+        if (item.statusCode >= 500) return true;
+        if (item.statusCode >= 400 && item.statusCode < 500) return false;
+      }
+    }
+  }
+  const msg = error instanceof Error ? error.message : String(error);
+  return /\[(UNAVAILABLE|DEADLINE_EXCEEDED|INTERNAL|5\d\d)\]|无法连接 OpenViking|fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENOTFOUND|ENETUNREACH|timed out/i.test(
+    msg,
+  );
 }
 
 function isNotFoundOpenVikingError(error: unknown): boolean {
@@ -348,7 +378,7 @@ export class OpenVikingMemoryAdapter {
                 targetUri: OPENVIKING_MEMORIES_ROOT,
                 limit: Math.min(30, cappedLimit + 8),
               })
-              .catch(() => null)
+              .catch((err) => (queryPrivate || isNotFoundOpenVikingError(err) ? null : Promise.reject(err)))
           : Promise.resolve(null),
       ]);
 
@@ -368,7 +398,7 @@ export class OpenVikingMemoryAdapter {
         .sort((a, b) => b.score - a.score)
         .slice(0, cappedLimit);
     } catch (error) {
-      throw new UserFacingError(formatOpenVikingError(error, this.baseUrl));
+      throw new UserFacingError(formatOpenVikingError(error, this.baseUrl), { cause: error });
     }
   }
 
@@ -437,25 +467,12 @@ export class OpenVikingMemoryAdapter {
             readonly: true,
           });
         }
-        out.sort((a, b) => {
-          const ra = SHARED_FILE_LABELS[`${group}/${a.name.toLowerCase()}`]?.rank ?? 99;
-          const rb = SHARED_FILE_LABELS[`${group}/${b.name.toLowerCase()}`]?.rank ?? 99;
-          if (ra !== rb) return ra - rb;
-          return group === "events" ? b.name.localeCompare(a.name) : a.name.localeCompare(b.name);
-        });
+        out.sort(compareSharedNodes);
         return out;
       }),
     );
 
-    return groupResults.flat().sort((a, b) => {
-      const ga = a.group === "other" ? 99 : SHARED_GROUP_RANK[a.group];
-      const gb = b.group === "other" ? 99 : SHARED_GROUP_RANK[b.group];
-      if (ga !== gb) return ga - gb;
-      const ra = SHARED_FILE_LABELS[`${a.group}/${a.name.toLowerCase()}`]?.rank ?? 99;
-      const rb = SHARED_FILE_LABELS[`${b.group}/${b.name.toLowerCase()}`]?.rank ?? 99;
-      if (ra !== rb) return ra - rb;
-      return a.group === "events" ? b.name.localeCompare(a.name) : a.name.localeCompare(b.name);
-    });
+    return groupResults.flat().sort(compareSharedNodes);
   }
 
   /** Read a single OpenViking document (L1 overview + L2 full content) with strict namespace boundary check. */

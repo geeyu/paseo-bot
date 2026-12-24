@@ -15,6 +15,7 @@ import { webhookEntrySchema, type WebhookEntry, type WebhookSource } from "../sh
 import { UserFacingError } from "../shared/errors.ts";
 import { atomicWrite, readJson, WriteChain } from "./files.ts";
 import { webhooksPath } from "./paths.ts";
+import type { RuntimeDb } from "./runtime-db.ts";
 
 const webhookStoreSchema = z
   .object({
@@ -137,6 +138,7 @@ export interface WebhookDispatchHandler {
 
 export class WebhookManager {
   private readonly path: string;
+  private readonly db?: RuntimeDb;
   private readonly dispatch: WebhookDispatchHandler;
   private readonly log: (level: "info" | "warn" | "error", message: string) => void;
   private readonly chain = new WriteChain();
@@ -146,11 +148,13 @@ export class WebhookManager {
 
   constructor(options: {
     path?: string;
+    db?: RuntimeDb;
     dispatch: WebhookDispatchHandler;
     log?: (level: "info" | "warn" | "error", message: string) => void;
     maxRequestsPerMinute?: number;
   }) {
     this.path = options.path ?? webhooksPath();
+    this.db = options.db;
     this.dispatch = options.dispatch;
     this.log = options.log ?? (() => {});
     this.rateLimiter = new RateLimiterMemory({
@@ -160,6 +164,39 @@ export class WebhookManager {
   }
 
   async load(): Promise<void> {
+    if (this.db) {
+      const rawRows = this.db.listWebhooksRaw();
+      const parsed: WebhookEntry[] = [];
+      for (const raw of rawRows) {
+        try {
+          const result = webhookEntrySchema.safeParse(JSON.parse(raw));
+          if (result.success) {
+            parsed.push(result.data);
+          } else {
+            this.log("warn", `跳过损坏的 SQLite Webhook 记录：${result.error.message}`);
+          }
+        } catch (error) {
+          this.log("warn", `跳过无法解析的 SQLite Webhook JSON：${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      if (rawRows.length === 0 && !this.db.getMeta("webhooks_migrated")) {
+        const legacy = await readJson(this.path, webhookStoreSchema.parse).catch((error) => {
+          this.log("warn", `读取旧版 webhooks.json 失败，已跳过自动导入：${error instanceof Error ? error.message : String(error)}`);
+          return undefined;
+        });
+        if (legacy?.webhooks.length) {
+          this.entries = legacy.webhooks;
+          await this.chain.run(() => this.persistUnlocked());
+          this.log("info", `已从旧版 webhooks.json 自动导入 ${this.entries.length} 条 Webhook 到 SQLite`);
+        } else {
+          this.entries = [];
+        }
+      } else {
+        this.entries = parsed;
+      }
+      return;
+    }
+
     const stored = await readJson(this.path, webhookStoreSchema.parse);
     this.entries = stored?.webhooks ?? [];
   }
@@ -339,6 +376,17 @@ export class WebhookManager {
   }
 
   private async persistUnlocked(): Promise<void> {
+    if (this.db) {
+      this.db.replaceWebhooksRaw(
+        this.entries.map((entry) => ({
+          id: entry.id,
+          connectionId: entry.connectionId,
+          json: JSON.stringify(entry),
+          updatedAt: entry.updatedAt,
+        })),
+      );
+      return;
+    }
     await atomicWrite(this.path, { version: 1, webhooks: this.entries });
   }
 }

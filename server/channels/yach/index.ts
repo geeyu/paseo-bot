@@ -1161,6 +1161,7 @@ class YachAdapter implements ChannelAdapter {
         this.#ctx.log("info", "知音楼长连接已恢复，重置重连退避计数");
         this.#failCount = 0;
       }
+      this.#ctx.onReady?.();
       return;
     }
     if (statusNum === NET_STATUS_DISCONNECTED) {
@@ -1180,6 +1181,8 @@ class YachAdapter implements ChannelAdapter {
         // ignore
       }
       this.#scheduleReconnect(`auth error code=${code}`);
+    } else {
+      this.#ctx.onReady?.();
     }
   }
 

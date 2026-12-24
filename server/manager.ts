@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { AgentToolDefinition } from "@getpaseo/plugin/server";
@@ -19,11 +19,9 @@ import type {
   MemoryDocumentView,
   MemoryEntry,
   MemoryHit,
-  MemoryOverviewEntry,
   MemoryOverviewSnapshot,
   OpenVikingGlobalState,
   PeerBotCard,
-  SharedMemoryNode,
   SpaceFileName,
   SpaceFilesSnapshot,
 } from "../shared/contracts.ts";
@@ -33,54 +31,44 @@ import { imSettings, type ImSettings } from "../shared/settings.ts";
 import { A2aRouter, type A2aAskResult } from "./a2a.ts";
 import { waitForTask } from "./agents.ts";
 import { Bridge } from "./bridge.ts";
-import { CallbackServer, type CallbackContext, type CardActionSpec } from "./callback-server.ts";
+import {
+  CallbackServer,
+  hasLegacyInlineCallbackSecret,
+  stripInlineCallbackSecret,
+  type CallbackContext,
+  type CardActionSpec,
+} from "./callback-server.ts";
 import {
   detectRuntimeCompatibility,
   evaluateRuntimeCompatibility,
   type RuntimeCompatibilityReport,
 } from "./compat.ts";
 import { BotConsoleServer } from "./console-server.ts";
-import { botTemplateSchema, ConfigSnapshotStore, exportBotTemplate, type SnapshotSummary } from "./config-snapshots.ts";
+import { ConfigSnapshotStore, type SnapshotSummary } from "./config-snapshots.ts";
 import { connectLocalDaemon, type DaemonConnection } from "./daemon.ts";
 import { DeferredRegistry } from "./deferred.ts";
 import { redactOutboundText } from "./dlp.ts";
 import { sleep, WriteChain } from "./files.ts";
 import { HealthMonitor, type HealthSnapshot } from "./health-monitor.ts";
-import { decodeDataImageUri } from "./channels/yach/cards.ts";
 import {
-  type StudioGeneratePayload,
-  type StudioJobSnapshot,
-  type StudioSessionRecord,
-} from "./image-studio.ts";
-import {
-  resolveContainedSpaceFile,
-  runGeminiImageSubagent,
   SUBAGENT_ROLE_LABEL,
   type GenerateImageSubagentInput,
   type GenerateImageSubagentResult,
   type ImageSubagentDeps,
 } from "./image-subagent.ts";
+import { ManagerMemoryService } from "./manager-memory.ts";
+import { ManagerOpsService } from "./manager-ops.ts";
+import { ManagerSpaceService } from "./manager-space.ts";
+import { ManagerStudioService } from "./manager-studio.ts";
 import {
   appendDailyLog,
   clearMemoryCaches,
   ensureSpaceScaffold,
-  forgetMemoryEntry,
   parseMemoryEntries,
-  readSpaceSnapshot,
-  saveMemoryEntry,
-  saveSpaceFile,
-  searchSpaceMemory,
   syncSoulFrontmatter,
   testMemoryBackend as probeMemoryBackend,
 } from "./memory.ts";
-import {
-  loadSharedOpenVikingConfig,
-  OpenVikingMemoryAdapter,
-  openVikingConfigFromMemory,
-  resolveOpenVikingNamespace,
-  saveSharedOpenVikingConfig,
-  type SharedOpenVikingConfig,
-} from "./memory-openviking.ts";
+import type { SharedOpenVikingConfig } from "./memory-openviking.ts";
 import { RuntimeDb, type ActivityEvent, type ScheduleRunRecord } from "./runtime-db.ts";
 import { deliverCollectedImages, prepareOutboundImages } from "./channels/card-renderer.ts";
 import type { AdapterContext, ChannelAdapter, ChannelDefinition, PairingSession } from "./channels/types.ts";
@@ -89,14 +77,12 @@ import { Registry } from "./registry.ts";
 import { SecretStore } from "./secret-store.ts";
 import { A2A_TRACE_LABEL, CONNECTION_LABEL, CONVERSATION_LABEL, migrateBindingTargets, Router, SPACE_LABEL, TARGET_CHAT_LABEL } from "./routing.ts";
 import { Scheduler, type ScheduleRunOutcome, type UpsertScheduleInput } from "./scheduler.ts";
-import { readSpaceCapabilities, saveSpaceCapabilities } from "./space-config.ts";
 import { StateStore } from "./state-store.ts";
 import { buildBotAgentTools, type SendCardToolInput, type SendCardToolResult } from "./tools.ts";
-import { fetchPaseoOverview, runPaseoPluginControl } from "./paseo-admin.ts";
-import { WebhookManager, type NormalizedAlertEvent, type UpsertWebhookInput } from "./webhooks.ts";
+import { WebhookManager, type UpsertWebhookInput } from "./webhooks.ts";
 import { CHANNEL_DEFINITIONS } from "./channels/registry.ts";
 import { mapProjectChoices, mapProviderChoices, mapWorkspaceChoices, readAgentProfiles } from "./choices.ts";
-import { connectionRoot, openVikingConfigPath, resolveDataRoot, resolvePaseoHome } from "./paths.ts";
+import { connectionRoot, resolveDataRoot, resolvePaseoHome } from "./paths.ts";
 
 export interface ConnectInput {
   channel: BotChannelId;
@@ -179,7 +165,10 @@ export class Manager {
   private readonly spacePathCache = new Map<string, string>();
   private readonly memoryCountCache = new Map<string, number>();
   private readonly openVikingKeyCache = new Map<string, string>();
-  private readonly studioJobs = new Map<string, StudioJobSnapshot>();
+  private readonly spaceService: ManagerSpaceService;
+  private readonly memoryService: ManagerMemoryService;
+  private readonly studioService: ManagerStudioService;
+  private readonly opsService: ManagerOpsService;
   private daemonConnection: DaemonConnection | null = null;
   private daemonPromise: Promise<PaseoApi> | null = null;
   private hostApi: PaseoApi | null = null;
@@ -189,7 +178,6 @@ export class Manager {
   private eventVersion = 0;
   private readonly choicesCache = new LRUCache<string, Choices>({ max: 4, ttl: 15_000 });
   private serverIdCache: string | null | undefined;
-  private sharedOpenVikingCache: SharedOpenVikingConfig | null | undefined;
   private compatReport: RuntimeCompatibilityReport = evaluateRuntimeCompatibility({
     nodeVersion: process.version,
     paseoVersion: null,
@@ -207,6 +195,8 @@ export class Manager {
       intervalMs: 60_000,
     });
     this.scheduler = new Scheduler({
+      db: this.runtimeDb,
+      deferCatchUp: true,
       execute: (entry) => this.executeSchedule(entry),
       onChange: (connectionId, reason) => this.emitChange(reason, connectionId),
       onRunComplete: (ev) => {
@@ -274,20 +264,22 @@ export class Manager {
     });
     this.snapshots = new ConfigSnapshotStore();
     this.webhooks = new WebhookManager({
-      dispatch: (entry, event) => this.dispatchWebhook(entry, event),
+      db: this.runtimeDb,
+      dispatch: (entry, event) => this.opsService.dispatchWebhook(entry, event),
       log: (level, message) => console[level === "info" ? "log" : level](`[paseo-bot webhook] ${message}`),
     });
     this.callbackServer = new CallbackServer({
       onAction: (spec, ctx) => this.handleCardCallbackAction(spec, ctx),
       onWebhook: (hookId, rawBody, headers) => this.webhooks.handleIncoming(hookId, rawBody, headers),
-      onStudioGenerate: (session, payload) => this.handleStudioGenerate(session, payload),
-      onStudioJobStatus: (session, jobId) => this.getStudioJobStatus(session, jobId),
+      onStudioGenerate: (session, payload) => this.studioService.handleStudioGenerate(session, payload),
+      onStudioJobStatus: (session, jobId) => this.studioService.getStudioJobStatus(session, jobId),
       log: (level, message) => console[level === "info" ? "log" : level](`[paseo-bot callback] ${message}`),
     });
     this.consoleServer = new BotConsoleServer({
       home: this.home,
       handlers: {
         list: () => this.list(),
+        getBotConfig: (id) => this.registry.get(id)?.bot,
         saveEnabled: async (id, enabled, revision) => {
           const current = this.registry.get(id);
           if (!current) throw new UserFacingError("机器人不存在。");
@@ -359,6 +351,74 @@ export class Manager {
         this.emitChange("health_alert", botId);
       },
       log: (level, message) => console[level === "info" ? "log" : level](message),
+    });
+    this.spaceService = new ManagerSpaceService({
+      registry: this.registry,
+      resolveSpacePath: (conn) => this.resolveSpacePath(conn),
+      refreshMemoryCount: (id, sp) => this.refreshMemoryCount(id, sp),
+      setMemoryCount: (id, count) => {
+        this.memoryCountCache.set(id, count);
+      },
+      emitChange: (reason, id) => this.emitChange(reason, id),
+    });
+    this.memoryService = new ManagerMemoryService({
+      home: this.home,
+      registry: this.registry,
+      secrets: this.secrets,
+      runtimeDb: this.runtimeDb,
+      openVikingKeyCache: this.openVikingKeyCache,
+      requireSpacePath: (id) => this.spaceService.requireSpacePath(id),
+      resolveSpacePath: (conn) => this.resolveSpacePath(conn),
+      refreshMemoryCount: (id, sp) => this.refreshMemoryCount(id, sp),
+      setMemoryCount: (id, count) => {
+        this.memoryCountCache.set(id, count);
+      },
+      runBotPrompt: (conn, opts) => this.runBotPrompt(conn, opts),
+      emitChange: (reason, id) => this.emitChange(reason, id),
+    });
+    this.studioService = new ManagerStudioService({
+      registry: this.registry,
+      runtimeDb: this.runtimeDb,
+      callbackServer: this.callbackServer,
+      signal: this.controller.signal,
+      daemon: () => this.daemon(),
+      requireSpacePath: (id) => this.spaceService.requireSpacePath(id),
+      resolveSpacePath: (conn) => this.resolveSpacePath(conn),
+      resolveTargetChatIdForSchedule: (conn, explicit) => this.resolveTargetChatIdForSchedule(conn, explicit),
+      deliverOutboundText: (conn, explicit, text, card) => this.deliverOutboundText(conn, explicit, text, card),
+      paseoUrlForAgent: (agentId) => this.paseoUrlForAgent(agentId),
+      makeLogger: (conn) => this.makeLogger(conn),
+      emitChange: (reason, id) => this.emitChange(reason, id),
+    });
+    this.opsService = new ManagerOpsService({
+      registry: this.registry,
+      runtimeDb: this.runtimeDb,
+      scheduler: this.scheduler,
+      webhooks: this.webhooks,
+      snapshots: this.snapshots,
+      healthMonitor: this.healthMonitor,
+      callbackServer: this.callbackServer,
+      listActiveIds: () => [...this.active.keys()],
+      activate: (conn) => this.activate(conn),
+      deactivate: (id) => this.deactivate(id),
+      clearCachesOnRollback: () => {
+        this.spacePathCache.clear();
+        this.memoryCountCache.clear();
+        this.openVikingKeyCache.clear();
+        this.memoryService.clearCaches();
+      },
+      resolveSpacePath: (conn) => this.resolveSpacePath(conn),
+      connectInternal: (input) =>
+        this.connect({
+          channel: "internal",
+          name: input.name,
+          target: input.target,
+          policy: input.policy,
+          bot: input.bot,
+        }),
+      runBotPrompt: (conn, opts) => this.runBotPrompt(conn, opts),
+      deliverOutboundText: (conn, explicit, text, card) => this.deliverOutboundText(conn, explicit, text, card),
+      emitChange: (reason, id) => this.emitChange(reason, id),
     });
   }
 
@@ -476,10 +536,19 @@ export class Manager {
     await this.scheduler.load();
     await this.webhooks.load().catch(() => {});
     if (this.controller.signal.aborted) return;
-    await this.callbackServer.start().catch(() => {});
+
+    // Transparently migrate legacy inline callback.json secret into SecretStore (`0o600`).
+    let callbackSecret = (await this.secrets.readGlobal("callback").catch(() => undefined))?.secret;
+    const legacyCallbackSecret = hasLegacyInlineCallbackSecret();
+    if (!callbackSecret && legacyCallbackSecret) {
+      await this.secrets.writeGlobal("callback", { secret: legacyCallbackSecret }).catch(() => {});
+      await stripInlineCallbackSecret().catch(() => {});
+      callbackSecret = legacyCallbackSecret;
+    }
+    await this.callbackServer.start(callbackSecret).catch(() => {});
     await this.consoleServer.start().catch(() => {});
     if (this.controller.signal.aborted) return;
-    this.sharedOpenVikingCache = loadSharedOpenVikingConfig(openVikingConfigPath(this.home));
+    await this.memoryService.hydrateSharedOpenViking().catch(() => {});
     for (const connection of this.registry.list()) {
       if (this.controller.signal.aborted) return;
       await this.readOpenVikingApiKey(connection.id).catch(() => {});
@@ -523,10 +592,11 @@ export class Manager {
     this.daemonPromise = null;
     this.hostApi = null;
     this.choicesCache.clear();
-    this.studioJobs.clear();
+    this.studioService.clearJobs();
     this.spacePathCache.clear();
     this.memoryCountCache.clear();
     this.openVikingKeyCache.clear();
+    this.memoryService.clearCaches();
     this.errors.clear();
     this.ready.clear();
     this.connChains.clear();
@@ -728,16 +798,11 @@ export class Manager {
   }
 
   private resolveSharedOpenViking(): SharedOpenVikingConfig | null {
-    if (this.sharedOpenVikingCache === undefined) {
-      this.sharedOpenVikingCache = loadSharedOpenVikingConfig(openVikingConfigPath(this.home));
-    }
-    return this.sharedOpenVikingCache;
+    return this.memoryService.resolveSharedOpenViking();
   }
 
   private getCachedOpenVikingApiKey(id: string): string | undefined {
-    const perBot = this.openVikingKeyCache.get(id)?.trim();
-    if (perBot) return perBot;
-    return this.resolveSharedOpenViking()?.apiKey;
+    return this.memoryService.getCachedOpenVikingApiKey(id);
   }
 
   private applyDefaultMemoryBackend(bot?: BotConfig): BotConfig | undefined {
@@ -1281,6 +1346,7 @@ export class Manager {
       });
       this.ready.add(connection.id);
       this.errors.delete(connection.id);
+      this.scheduler.notifyConnectionReady(connection.id);
       this.emitChange("ready", connection.id);
       return;
     }
@@ -1321,11 +1387,24 @@ export class Manager {
         cardActions: this.callbackServer,
         mediaPublisher: this.callbackServer,
         resolveSpacePath: () => this.syncSpacePathFromConfig(this.registry.get(connection.id) ?? connection),
+        readOpenVikingApiKey: () => this.readOpenVikingApiKey(connection.id),
         openImageStudio: (studioInput) => this.openBotImageStudio({ id: connection.id, ...studioInput }),
       },
       new Router(() => this.daemon(), this.makeLogger(connection)),
     );
     let entry!: ActiveConnection;
+    const markReadyAndRecover = (): void => {
+      if (this.active.get(connection.id) !== entry) return;
+      const wasReady = this.ready.has(connection.id);
+      const hadError = this.errors.has(connection.id);
+      this.ready.add(connection.id);
+      this.errors.delete(connection.id);
+      this.scheduler.notifyConnectionReady(connection.id);
+      if (!wasReady || hadError) {
+        this.emitChange("ready", connection.id);
+        this.resumeOrphanJobs(connection, entry);
+      }
+    };
     const context: AdapterContext = {
       connectionId: connection.id,
       config: connection,
@@ -1349,6 +1428,9 @@ export class Manager {
         if (this.active.get(connection.id) !== entry) return;
         void this.onGroupEvents(connection.id, events);
       },
+      onReady: () => {
+        markReadyAndRecover();
+      },
       onError: (error) => {
         if (this.active.get(connection.id) !== entry) return;
         this.errors.set(connection.id, error.message);
@@ -1368,11 +1450,7 @@ export class Manager {
     entry.startTask = adapter
       .start()
       .then(() => {
-        if (this.active.get(connection.id) !== entry) return;
-        this.ready.add(connection.id);
-        this.errors.delete(connection.id);
-        this.emitChange("ready", connection.id);
-        this.resumeOrphanJobs(connection, entry);
+        markReadyAndRecover();
       })
       .catch((error) => {
         if (this.active.get(connection.id) !== entry) return;
@@ -1465,35 +1543,11 @@ export class Manager {
 
   // ---------------------------------------------------------------------------
   // Space Files, Memory Vault, Consolidation, Scheduler & A2A Execution
+  // (Delegated to cohesive domain services: ManagerSpaceService & ManagerMemoryService)
   // ---------------------------------------------------------------------------
 
-  private async requireSpacePath(id: string): Promise<{ connection: Connection; spacePath: string }> {
-    const connection = this.registry.get(id);
-    if (!connection) throw new UserFacingError("机器人不存在。");
-    const spacePath = await this.resolveSpacePath(connection);
-    if (!spacePath) {
-      throw new UserFacingError("该机器人尚未绑定 Space 目录或项目，请先在「路由与大脑」中配置 Space 目录。");
-    }
-    return { connection, spacePath };
-  }
-
   async getSpaceFiles(id: string): Promise<SpaceFilesSnapshot> {
-    const connection = this.registry.get(id);
-    if (!connection) throw new UserFacingError("机器人不存在。");
-    const spacePath = await this.resolveSpacePath(connection);
-    if (spacePath) {
-      const botCfg = resolveBotConfig(connection.bot);
-      await ensureSpaceScaffold(spacePath, {
-        name: connection.name,
-        role: botCfg.identity.role,
-        description: botCfg.identity.description,
-        skills: botCfg.identity.skills,
-        greeting: botCfg.identity.greeting,
-      }).catch(() => {});
-    }
-    const snapshot = await readSpaceSnapshot(spacePath);
-    this.memoryCountCache.set(connection.id, snapshot.memoryEntries.length);
-    return snapshot;
+    return this.spaceService.getSpaceFiles(id);
   }
 
   async saveSpaceMarkdown(
@@ -1502,16 +1556,7 @@ export class Manager {
     content: string,
     options?: { bodyOnly?: boolean },
   ): Promise<{ ok: boolean; spacePath: string }> {
-    const { connection, spacePath } = await this.requireSpacePath(id);
-    const savedRoot = await saveSpaceFile(spacePath, file, content, options);
-    if (file === "MEMORY.md") {
-      await this.refreshMemoryCount(connection.id, savedRoot);
-    }
-    if (file === "SOUL.md" || file === "IDENTITY.md" || file === "TOOLS.md") {
-      await this.registry.mutate(connection.id, (cur) => ({ ...cur, revision: cur.revision + 1 }));
-    }
-    this.emitChange("space_saved", connection.id);
-    return { ok: true, spacePath: savedRoot };
+    return this.spaceService.saveSpaceMarkdown(id, file, content, options);
   }
 
   async getSpaceCapabilities(id: string): Promise<{
@@ -1520,11 +1565,7 @@ export class Manager {
     capabilities: SpaceCapabilitiesConfig;
     toolsMarkdown: string;
   }> {
-    const connection = this.registry.get(id);
-    if (!connection) throw new UserFacingError("机器人不存在。");
-    const spacePath = await this.resolveSpacePath(connection);
-    const botCfg = resolveBotConfig(connection.bot);
-    return readSpaceCapabilities(spacePath, connection.name, botCfg);
+    return this.spaceService.getSpaceCapabilities(id);
   }
 
   async saveSpaceCapabilitiesConfig(
@@ -1536,20 +1577,11 @@ export class Manager {
     capabilities: SpaceCapabilitiesConfig;
     toolsMarkdown: string;
   }> {
-    const { connection, spacePath } = await this.requireSpacePath(id);
-    const saved = await saveSpaceCapabilities(spacePath, connection.name, capabilities);
-    await this.registry.mutate(connection.id, (cur) => ({ ...cur, revision: cur.revision + 1 }));
-    this.emitChange("space_saved", connection.id);
-    return { ok: true, ...saved };
+    return this.spaceService.saveSpaceCapabilitiesConfig(id, capabilities);
   }
 
   private async readOpenVikingApiKey(id: string): Promise<string | undefined> {
-    const cached = this.openVikingKeyCache.get(id);
-    if (cached !== undefined) return cached || this.resolveSharedOpenViking()?.apiKey;
-    const secrets = await this.secrets.read(id).catch(() => undefined);
-    const key = secrets?.openVikingApiKey?.trim() ?? "";
-    this.openVikingKeyCache.set(id, key);
-    return key || this.resolveSharedOpenViking()?.apiKey;
+    return this.memoryService.readOpenVikingApiKey(id);
   }
 
   async searchMemory(
@@ -1557,78 +1589,18 @@ export class Manager {
     query: string,
     options?: { includeShared?: boolean; scope?: "all" | "private" | "shared"; limit?: number },
   ): Promise<{ hits: MemoryHit[] }> {
-    const { connection, spacePath } = await this.requireSpacePath(id);
-    const botCfg = resolveBotConfig(connection.bot);
-    const openVikingApiKey =
-      botCfg.memory.backend === "openviking" ? await this.readOpenVikingApiKey(connection.id) : undefined;
-    const hits = await searchSpaceMemory(spacePath, {
-      query,
-      includeShared: options?.includeShared ?? botCfg.memory.inheritShared,
-      scope: options?.scope,
-      limit: options?.limit ?? 12,
-      openViking:
-        botCfg.memory.backend === "openviking"
-          ? { botId: connection.id, memory: botCfg.memory, apiKey: openVikingApiKey }
-          : undefined,
-    });
-    return { hits };
+    return this.memoryService.searchMemory(id, query, options);
   }
 
   async saveMemory(
     id: string,
     input: { text: string; category?: MemoryCategory; supersedes?: string; dailyOnly?: boolean },
   ): Promise<{ entry: MemoryEntry }> {
-    const { connection, spacePath } = await this.requireSpacePath(id);
-    const botCfg = resolveBotConfig(connection.bot);
-    const openVikingApiKey =
-      botCfg.memory.backend === "openviking" ? await this.readOpenVikingApiKey(connection.id) : undefined;
-    const entry = await saveMemoryEntry(spacePath, {
-      text: input.text,
-      category: input.category,
-      supersedes: input.supersedes,
-      dailyOnly: input.dailyOnly,
-      timeZone: botCfg.memory.timezone,
-      openViking:
-        botCfg.memory.backend === "openviking"
-          ? { botId: connection.id, memory: botCfg.memory, apiKey: openVikingApiKey }
-          : undefined,
-      seed: {
-        name: connection.name,
-        role: botCfg.identity.role,
-        description: botCfg.identity.description,
-        skills: botCfg.identity.skills,
-        greeting: botCfg.identity.greeting,
-      },
-    });
-    await this.refreshMemoryCount(connection.id, spacePath);
-    this.runtimeDb.record({
-      botId: connection.id,
-      kind: "memory",
-      title: `新增长期记忆（${entry.category}）`,
-      summary: entry.text,
-      status: "ok",
-    });
-    this.emitChange("memory_saved", connection.id);
-    return { entry };
+    return this.memoryService.saveMemory(id, input);
   }
 
   async forgetMemory(id: string, entryId: string): Promise<{ removed: boolean }> {
-    const { connection, spacePath } = await this.requireSpacePath(id);
-    const botCfg = resolveBotConfig(connection.bot);
-    const openVikingApiKey =
-      botCfg.memory.backend === "openviking" ? await this.readOpenVikingApiKey(connection.id) : undefined;
-    const removed = await forgetMemoryEntry(
-      spacePath,
-      entryId,
-      botCfg.memory.backend === "openviking"
-        ? { botId: connection.id, memory: botCfg.memory, apiKey: openVikingApiKey }
-        : undefined,
-    );
-    if (removed) {
-      await this.refreshMemoryCount(connection.id, spacePath);
-      this.emitChange("memory_deleted", connection.id);
-    }
-    return { removed };
+    return this.memoryService.forgetMemory(id, entryId);
   }
 
   async testMemoryBackend(input: {
@@ -1637,142 +1609,19 @@ export class Manager {
     apiKey?: string;
     saveKey?: boolean;
   }): Promise<{ ok: boolean; backend: "local" | "openviking"; detail: string }> {
-    const connection = this.registry.get(input.id);
-    if (!connection) throw new UserFacingError("机器人不存在。");
-    const botCfg = resolveBotConfig(connection.bot);
-    const memoryCfg = input.url?.trim()
-      ? { ...botCfg.memory, backend: "openviking" as const, openVikingUrl: input.url.trim() }
-      : botCfg.memory;
-    let apiKey = input.apiKey?.trim();
-    if (input.saveKey && apiKey !== undefined) {
-      await this.secrets.merge(connection.id, { openVikingApiKey: apiKey });
-      this.openVikingKeyCache.set(connection.id, apiKey);
-    }
-    if (!apiKey) {
-      apiKey = await this.readOpenVikingApiKey(connection.id);
-    }
-    return probeMemoryBackend(connection.id, memoryCfg, apiKey);
+    return this.memoryService.testMemoryBackend(input);
   }
 
   async getMemoryOverview(id: string): Promise<MemoryOverviewSnapshot> {
-    const connection = this.registry.get(id);
-    if (!connection) throw new UserFacingError("机器人不存在。");
-    const botCfg = resolveBotConfig(connection.bot);
-    const spacePath = await this.resolveSpacePath(connection);
-    const snapshot = await readSpaceSnapshot(spacePath);
-    const localEntries: MemoryOverviewEntry[] = snapshot.memoryEntries.map((entry) => ({
-      ...entry,
-      source: "local",
-    }));
-
-    if (botCfg.memory.backend !== "openviking") {
-      return {
-        engine: "local",
-        connected: true,
-        endpoint: "本地 Markdown + Orama",
-        namespace: spacePath || "未绑定 Space",
-        error: null,
-        inheritShared: botCfg.memory.inheritShared,
-        privateEntries: localEntries,
-        sharedNodes: [],
-        layeredSummary: null,
-      };
-    }
-
-    const apiKey = await this.readOpenVikingApiKey(connection.id);
-    const ovCfg = openVikingConfigFromMemory(connection.id, botCfg.memory, apiKey);
-    const adapter = new OpenVikingMemoryAdapter(ovCfg);
-    const namespace = resolveOpenVikingNamespace(connection.id, botCfg.memory.openVikingNamespace);
-
-    const probe = await adapter.testConnection();
-    if (!probe.ok) {
-      return {
-        engine: "openviking",
-        connected: false,
-        endpoint: adapter.baseUrl,
-        namespace,
-        error: probe.detail,
-        inheritShared: botCfg.memory.inheritShared,
-        privateEntries: localEntries,
-        sharedNodes: [],
-        layeredSummary: null,
-      };
-    }
-
-    const [remotePrivate, sharedNodes, layeredSummary] = await Promise.all([
-      adapter.listPrivateEntries().catch(() => [] as MemoryOverviewEntry[]),
-      botCfg.memory.inheritShared
-        ? adapter.listSharedNodes().catch(() => [] as SharedMemoryNode[])
-        : Promise.resolve([] as SharedMemoryNode[]),
-      adapter
-        .loadLayeredSummary(3600, { includeShared: botCfg.memory.inheritShared })
-        .catch(() => null),
-    ]);
-
-    const seenIds = new Set<string>();
-    const mergedPrivate: MemoryOverviewEntry[] = [];
-    for (const item of [...remotePrivate, ...localEntries]) {
-      if (seenIds.has(item.id)) continue;
-      seenIds.add(item.id);
-      mergedPrivate.push(item);
-    }
-
-    this.memoryCountCache.set(connection.id, mergedPrivate.length);
-    return {
-      engine: "openviking",
-      connected: true,
-      endpoint: adapter.baseUrl,
-      namespace,
-      error: null,
-      inheritShared: botCfg.memory.inheritShared,
-      privateEntries: mergedPrivate,
-      sharedNodes,
-      layeredSummary,
-    };
+    return this.memoryService.getMemoryOverview(id);
   }
 
   async readMemoryDocument(id: string, uri: string): Promise<MemoryDocumentView> {
-    const connection = this.registry.get(id);
-    if (!connection) throw new UserFacingError("机器人不存在。");
-    const botCfg = resolveBotConfig(connection.bot);
-    if (botCfg.memory.backend !== "openviking") {
-      throw new UserFacingError("当前机器人处于本地降级模式，不支持读取 OpenViking URI。");
-    }
-    const apiKey = await this.readOpenVikingApiKey(connection.id);
-    const adapter = new OpenVikingMemoryAdapter(openVikingConfigFromMemory(connection.id, botCfg.memory, apiKey));
-    return adapter.readDocument(uri, { allowShared: botCfg.memory.inheritShared });
+    return this.memoryService.readMemoryDocument(id, uri);
   }
 
   async getGlobalOpenViking(): Promise<OpenVikingGlobalState> {
-    this.sharedOpenVikingCache = loadSharedOpenVikingConfig(openVikingConfigPath(this.home));
-    const shared = this.sharedOpenVikingCache;
-    if (!shared) {
-      return {
-        enabled: false,
-        url: "http://127.0.0.1:1933",
-        hasApiKey: false,
-        ok: false,
-        detail: "尚未配置全局 OpenViking 服务地址",
-        latencyMs: null,
-      };
-    }
-    const started = Date.now();
-    const adapter = new OpenVikingMemoryAdapter({
-      botId: "global-probe",
-      baseUrl: shared.url,
-      apiKey: shared.apiKey,
-    });
-    const probe = await adapter.testConnection();
-    return {
-      enabled: shared.enabled,
-      url: shared.url,
-      hasApiKey: Boolean(shared.apiKey),
-      ok: probe.ok,
-      detail: probe.ok
-        ? `已连通 OpenViking（${shared.url}），私域与共享知识库读写正常`
-        : probe.detail,
-      latencyMs: Date.now() - started,
-    };
+    return this.memoryService.getGlobalOpenViking();
   }
 
   async saveGlobalOpenViking(input: {
@@ -1781,39 +1630,7 @@ export class Manager {
     apiKey?: string;
     syncExistingBots?: boolean;
   }): Promise<OpenVikingGlobalState & { syncedBots: number }> {
-    const prevUrl = this.resolveSharedOpenViking()?.url ?? "http://127.0.0.1:1933";
-    const saved = await saveSharedOpenVikingConfig(input, openVikingConfigPath(this.home));
-    this.sharedOpenVikingCache = saved;
-
-    let syncedBots = 0;
-    if (saved?.enabled && saved.url && input.syncExistingBots !== false) {
-      for (const conn of this.registry.list()) {
-        const botCfg = resolveBotConfig(conn.bot);
-        const shouldSync =
-          botCfg.memory.backend === "openviking" &&
-          (!botCfg.memory.openVikingUrl ||
-            botCfg.memory.openVikingUrl === prevUrl ||
-            botCfg.memory.openVikingUrl === "http://127.0.0.1:1933");
-        if (shouldSync && botCfg.memory.openVikingUrl !== saved.url) {
-          await this.registry.mutate(conn.id, (current) => ({
-            ...current,
-            bot: {
-              ...resolveBotConfig(current.bot),
-              memory: {
-                ...resolveBotConfig(current.bot).memory,
-                backend: "openviking",
-                openVikingUrl: saved.url,
-              },
-            },
-          }));
-          syncedBots += 1;
-        }
-      }
-    }
-
-    this.emitChange("openviking_global_saved");
-    const status = await this.getGlobalOpenViking();
-    return { ...status, syncedBots };
+    return this.memoryService.saveGlobalOpenViking(input);
   }
 
   private async runBotPrompt(
@@ -1836,11 +1653,13 @@ export class Manager {
       state = new StateStore(connection.id);
       await state.load();
     }
+    const openVikingApiKey = await this.readOpenVikingApiKey(connection.id).catch(() => undefined);
     const router = new Router(() => this.daemon(), this.makeLogger(connection));
     const prepared = await router.prepare(connection, state, options.conversationKey, options.title, {
       background: options.background,
       persistConversation: options.persistConversation,
       extraLabels: options.extraLabels,
+      ...(openVikingApiKey ? { openVikingApiKey } : {}),
     });
     const combinedSignal = options.signal
       ? AbortSignal.any([this.controller.signal, options.signal])
@@ -2006,65 +1825,7 @@ export class Manager {
   }
 
   async consolidateMemory(id: string): Promise<{ ok: boolean; summary: string }> {
-    const { connection, spacePath } = await this.requireSpacePath(id);
-    const botCfg = resolveBotConfig(connection.bot);
-    await ensureSpaceScaffold(spacePath, {
-      name: connection.name,
-      role: botCfg.identity.role,
-      description: botCfg.identity.description,
-      skills: botCfg.identity.skills,
-      greeting: botCfg.identity.greeting,
-    });
-    const snapshot = await readSpaceSnapshot(spacePath);
-    if (!snapshot.dailyLogs.length && !snapshot.memoryEntries.length) {
-      return { ok: true, summary: "当前尚无待整理的每日记录，已确认 Space 记忆库初始化正常。" };
-    }
-    if (!connection.target) {
-      await appendDailyLog(spacePath, "记忆整理检查完成（未配置模型去向，已跳过 AI 提炼）。", "consolidate", botCfg.memory.timezone);
-      return { ok: true, summary: "未配置模型去向，已刷新索引并跳过 AI 提炼。" };
-    }
-
-    const recentDailySummary = snapshot.dailyLogs
-      .slice(0, 3)
-      .map((item) => `### ${item.date}\n${item.preview}`)
-      .join("\n\n");
-
-    const prompt = [
-      "请执行本 Space 的例行记忆整理（Memory Consolidation）。",
-      "严格纪律：",
-      "1. 只提炼值得跨会话长期保留的完整陈述句（用户偏好、明确决策、关键项目事实、踩坑教训）。",
-      "2. 严禁转存原始聊天流水账，严禁拆碎成无主语三元组，严禁改写 OpenViking 共享知识层（preferences/entities/experiences/events）与 preferences/owner.md。",
-      "3. 优先调用 `im_memory_save` 写入新记忆（若取代旧条目请传 `supersedes`）；若无需新增，只简短说明原因。",
-      "",
-      "当前 MEMORY.md 已有条数：" + snapshot.memoryEntries.length,
-      recentDailySummary ? `最近每日记录摘要：\n${recentDailySummary}` : "（暂无近期每日记录）",
-    ].join("\n");
-
-    const reply = await this.runBotPrompt(connection, {
-      prompt,
-      conversationKey: `consolidate:${Date.now().toString(36)}`,
-      title: "记忆整理",
-      background: true,
-      persistConversation: false,
-    });
-
-    await appendDailyLog(
-      spacePath,
-      `完成一次记忆整理：${reply.replace(/\s+/g, " ").slice(0, 240)}`,
-      "consolidate",
-      botCfg.memory.timezone,
-    );
-    await this.refreshMemoryCount(connection.id, spacePath);
-    // Optional OpenViking session commit for server-side L0/L1 extraction.
-    if (botCfg.memory.backend === "openviking" && snapshot.dailyLogs.length) {
-      const apiKey = await this.readOpenVikingApiKey(connection.id);
-      const ov = new OpenVikingMemoryAdapter(openVikingConfigFromMemory(connection.id, botCfg.memory, apiKey));
-      await ov.commitNotesToSession(snapshot.dailyLogs.slice(0, 3).map((d) => `[${d.date}] ${d.preview}`)).catch(() => {});
-    }
-    // Warm local Orama index so UI search reflects latest files immediately.
-    await searchSpaceMemory(spacePath, { query: "", includeShared: false, limit: 1 }).catch(() => {});
-    this.emitChange("memory_consolidated", connection.id);
-    return { ok: true, summary: reply || "记忆整理完成。" };
+    return this.memoryService.consolidateMemory(id);
   }
 
   private async executeSchedule(entry: ScheduleEntry): Promise<ScheduleRunOutcome> {
@@ -2265,350 +2026,25 @@ export class Manager {
   async sendBotCard(
     input: { id: string } & Omit<SendCardToolInput, "chatId"> & { chatId?: string | null },
   ): Promise<SendCardToolResult> {
-    const connection = this.registry.get(input.id);
-    if (!connection) throw new UserFacingError("机器人不存在。");
-    const botCfg = resolveBotConfig(connection.bot);
-    const spacePath = await this.resolveSpacePath(connection).catch(() => botCfg.spacePath ?? null);
-
-    let coverImageUrl: string | undefined;
-    let coverImagePath: string | undefined;
-    const rawCover = input.coverImage?.trim();
-    if (rawCover) {
-      if (/^https?:\/\//i.test(rawCover)) {
-        coverImageUrl = rawCover;
-      } else {
-        const enforceSpace = botCfg.toolPolicy.profile !== "personal_admin";
-        let candidate: string | null = null;
-        if (enforceSpace) {
-          if (!spacePath) {
-            throw new UserFacingError("当前机器人未绑定 Space 目录，无法读取本地封面图。");
-          }
-          candidate =
-            (await resolveContainedSpaceFile(spacePath, rawCover)) ??
-            (await resolveContainedSpaceFile(join(connectionRoot(connection.id), "media"), rawCover));
-          if (!candidate) {
-            throw new UserFacingError("封面图路径必须位于当前机器人的 Space 目录内。");
-          }
-        } else {
-          candidate = isAbsolute(rawCover) || !spacePath ? rawCover : resolve(spacePath, rawCover);
-        }
-        if (candidate && existsSync(candidate)) {
-          // Prefer built-in media gateway hosting directly (avoid unnecessary OSS/COS upload attempts).
-          const published = await this.callbackServer.publishFile(candidate).catch(() => null);
-          if (published?.url) {
-            coverImageUrl = published.url;
-          } else {
-            coverImagePath = candidate;
-          }
-        }
-      }
-    }
-
-    const rawActionUrl = input.actionUrl?.trim();
-    const safeActionUrl = rawActionUrl && /^(?:https?|paseo):\/\//i.test(rawActionUrl) ? rawActionUrl : undefined;
-    if (rawActionUrl && !safeActionUrl) {
-      throw new UserFacingError("卡片跳转链接仅支持 https://、http:// 或 paseo:// 协议。");
-    }
-
-    const safeTitle = (await redactOutboundText(input.title, botCfg.dlp)).text;
-    const safeSubtitle = input.subtitle ? (await redactOutboundText(input.subtitle, botCfg.dlp)).text : undefined;
-    const safeFooter = input.footer ? (await redactOutboundText(input.footer, botCfg.dlp)).text : undefined;
-    const safeSummary = (await redactOutboundText(input.summary, botCfg.dlp)).text;
-    const safeFields = input.fields
-      ? await Promise.all(
-          input.fields.slice(0, 6).map(async (f) => ({
-            label: (await redactOutboundText(f.label, botCfg.dlp)).text,
-            value: (await redactOutboundText(f.value, botCfg.dlp)).text,
-          })),
-        )
-      : undefined;
-
-    const card: OutboundCard = {
-      kind: input.kind ?? "notice",
-      style: input.style ?? "action_card",
-      title: safeTitle,
-      ...(safeSubtitle ? { subtitle: safeSubtitle } : {}),
-      ...(coverImageUrl ? { coverImageUrl } : {}),
-      ...(coverImagePath ? { coverImagePath } : {}),
-      ...(safeFields?.length ? { fields: safeFields } : {}),
-      ...(safeActionUrl
-        ? {
-            actionUrl: safeActionUrl,
-            actionLabel: input.actionLabel?.trim() || "查看完整报告",
-          }
-        : {}),
-      ...(safeFooter ? { footer: safeFooter } : {}),
-    };
-
-    const delivery = await this.deliverOutboundText(connection, input.chatId ?? null, input.summary, card);
-    this.runtimeDb.record({
-      botId: connection.id,
-      kind: "im_out",
-      title: `发送富卡片：${safeTitle.slice(0, 48)}`,
-      summary: `${delivery.chatId ?? "未送达"} · ${safeSummary.slice(0, 140)}`,
-      status: delivery.delivered ? "ok" : "error",
-    });
-    this.emitChange("card_sent", connection.id);
-    return {
-      delivered: delivery.delivered,
-      chatId: delivery.chatId,
-      messageId: delivery.messageId ?? null,
-      coverImageUrl: coverImageUrl ?? null,
-    };
+    return this.studioService.sendBotCard(input);
   }
 
-  /** Invoke an isolated Gemini (`antigravity/gemini-*`) Paseo subagent to generate images,
-   * store them under `<spacePath>/generated-images/<YYYY-MM-DD>/<slug>-<id>/`, and host
-   * both direct image URLs and a `.zip` archive download URL via built-in `CallbackServer`. */
+  /** Invoke an isolated Gemini (`antigravity/gemini-*`) Paseo subagent to generate images. */
   async generateBotImages(
     input: { id: string } & GenerateImageSubagentInput,
     hooks?: { onProgress?: ImageSubagentDeps["onProgress"] },
   ): Promise<GenerateImageSubagentResult> {
-    const { connection, spacePath } = await this.requireSpacePath(input.id);
-    const result = await runGeminiImageSubagent(connection, spacePath, input, {
-      daemon: () => this.daemon(),
-      mediaPublisher: this.callbackServer,
-      allowedRefDirs: [join(connectionRoot(connection.id), "media")],
-      paseoUrlForAgent: (agentId) => this.paseoUrlForAgent(agentId),
-      onProgress: hooks?.onProgress,
-      signal: this.controller.signal,
-      log: this.makeLogger(connection),
-    });
-    this.runtimeDb.record({
-      botId: connection.id,
-      kind: "a2a",
-      title: `Gemini 子 Agent 生图完成（${result.images.length} 张）`,
-      summary: `${result.provider} · ${result.relativeOutputDir}${result.archive ? ` · ${result.archive.downloadName}` : ""}`,
-      status: "ok",
-      agentId: result.subagentId,
-    });
-    this.emitChange("images_generated", connection.id);
-    return result;
+    return this.studioService.generateBotImages(input, hooks);
   }
 
-  /** Send an interactive sidebar Image Studio `action_card` (`pc_slide=true`) into a bot's chat
-   * so users can paste/upload 1–4 reference images + prompt and trigger Gemini subagent generation. */
+  /** Send an interactive sidebar Image Studio `action_card` (`pc_slide=true`) into a bot's chat. */
   async openBotImageStudio(input: {
     id: string;
     chatId?: string | null;
     initialPrompt?: string;
     title?: string;
   }): Promise<{ delivered: boolean; chatId: string | null; messageId: string | null; studioUrl: string | null }> {
-    const connection = this.registry.get(input.id);
-    if (!connection) throw new UserFacingError("机器人不存在。");
-    if (!this.callbackServer.active) {
-      throw new UserFacingError("公网回调与媒体服务未就绪（请先配置 callback.json 的 publicBaseUrl），无法打开生图工作台。");
-    }
-    const targetChatId = this.resolveTargetChatIdForSchedule(connection, input.chatId ?? null);
-    if (!targetChatId) {
-      return { delivered: false, chatId: null, messageId: null, studioUrl: null };
-    }
-    const session = this.callbackServer.registerStudioSession({
-      botId: connection.id,
-      botName: connection.name,
-      chatId: targetChatId,
-      ...(input.initialPrompt?.trim() ? { initialPrompt: input.initialPrompt.trim() } : {}),
-    });
-    if (!session) {
-      throw new UserFacingError("无法生成生图工作台会话地址。");
-    }
-
-    const title = input.title?.trim() || `🎨 ${connection.name} · 生图工作台`;
-    const shortPrompt = input.initialPrompt?.trim().slice(0, 60) ?? "";
-    const summary = shortPrompt
-      ? `侧边栏上传参考图并生成配图（已预填：${shortPrompt}${input.initialPrompt!.trim().length > 60 ? "…" : ""}）。`
-      : "点击下方在侧边栏粘贴或上传参考图，生成后自动回发本群。";
-
-    const delivery = await this.deliverOutboundText(connection, targetChatId, summary, {
-      kind: "notice",
-      style: "action_card",
-      title,
-      actionUrl: session.url,
-      actionLabel: "打开生图工作台",
-    });
-
-    this.runtimeDb.record({
-      botId: connection.id,
-      kind: "im_out",
-      title: "发送交互式生图工作台卡片",
-      summary: `${targetChatId} · ${session.url}`,
-      status: delivery.delivered ? "ok" : "error",
-    });
-    return {
-      delivered: delivery.delivered,
-      chatId: delivery.chatId,
-      messageId: delivery.messageId ?? null,
-      studioUrl: session.url,
-    };
-  }
-
-  private async handleStudioGenerate(
-    session: StudioSessionRecord,
-    payload: StudioGeneratePayload,
-  ): Promise<{ jobId: string; status: "running" }> {
-    const { connection, spacePath } = await this.requireSpacePath(session.botId);
-    const jobId = `st_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-    const startedAt = Date.now();
-
-    // Save uploaded reference images strictly inside `<spacePath>/generated-images/refs/<YYYY-MM-DD>/<jobId>/`
-    const savedRefPaths: string[] = [];
-    if (payload.references.length > 0) {
-      const now = new Date();
-      const dateDir = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-      const refsDir = resolve(spacePath, "generated-images", "refs", dateDir, jobId);
-      await mkdir(refsDir, { recursive: true, mode: 0o700 });
-      for (let i = 0; i < payload.references.length; i += 1) {
-        const decoded = decodeDataImageUri(payload.references[i]!.dataUri);
-        if (!decoded) continue;
-        const dest = join(refsDir, `ref-${String(i + 1).padStart(2, "0")}${decoded.ext}`);
-        await writeFile(dest, decoded.buffer, { mode: 0o600 });
-        savedRefPaths.push(dest);
-      }
-    }
-
-    if (this.studioJobs.size >= 100) {
-      const oldest = this.studioJobs.keys().next().value;
-      if (oldest) this.studioJobs.delete(oldest);
-    }
-    const job: StudioJobSnapshot = {
-      jobId,
-      token: session.token,
-      botId: connection.id,
-      chatId: session.chatId,
-      status: "running",
-      phase: "saving_refs",
-      phaseMessage: "正在保存参考图并连接 Paseo…",
-      startedAt,
-      elapsedMs: 0,
-    };
-    this.studioJobs.set(jobId, job);
-
-    const updateJob = (patch: Partial<StudioJobSnapshot>) => {
-      const current = this.studioJobs.get(jobId) ?? job;
-      this.studioJobs.set(jobId, { ...current, ...patch, elapsedMs: Date.now() - startedAt });
-    };
-
-    void (async () => {
-      try {
-        const studioUrl = this.callbackServer.publicBaseUrl
-          ? `${this.callbackServer.publicBaseUrl}/studio/${session.token}`
-          : undefined;
-        const result = await this.generateBotImages(
-          {
-            id: connection.id,
-            prompt: payload.prompt,
-            count: payload.count,
-            aspectRatio: payload.aspectRatio,
-            bundleName: payload.bundleName,
-            visibleInPaseo: payload.visibleInPaseo !== false,
-            ...(studioUrl ? { studioUrl } : {}),
-            ...(savedRefPaths.length ? { referenceImages: savedRefPaths } : {}),
-          },
-          {
-            onProgress: (ev) => {
-              updateJob({
-                phase: ev.phase,
-                phaseMessage: ev.message,
-                ...(ev.subagentId ? { subagentId: ev.subagentId } : {}),
-                ...(ev.provider ? { provider: ev.provider } : {}),
-                ...(ev.paseoUrl ? { paseoUrl: ev.paseoUrl } : {}),
-              });
-            },
-          },
-        );
-        const paseoUrl = this.paseoUrlForAgent(result.subagentId);
-        updateJob({
-          phase: "delivering",
-          phaseMessage: "正在回发配图卡片到群聊…",
-          subagentId: result.subagentId,
-          provider: result.provider,
-          ...(paseoUrl ? { paseoUrl } : {}),
-        });
-        const finishedAt = Date.now();
-        const firstUrl = result.images.find((img) => img.url)?.url ?? undefined;
-        const galleryUrl = result.galleryUrl ?? undefined;
-        const shortName = payload.bundleName?.trim().slice(0, 22);
-        const cardTitle = shortName
-          ? `🎨 ${shortName}（${result.images.length} 张）`
-          : `🎨 生图完成（${result.images.length} 张）`;
-        const metaParts = [
-          payload.aspectRatio,
-          savedRefPaths.length ? `已融合 ${savedRefPaths.length} 张参考图` : null,
-        ].filter(Boolean);
-        const conciseBody = `${metaParts.join(" · ")}，点击查看全部高清图并按需下载。`;
-        const targetJumpUrl = galleryUrl ?? firstUrl ?? result.archive?.url;
-
-        const delivery = await this.deliverOutboundText(connection, session.chatId, conciseBody, {
-          kind: "notice",
-          style: "action_card",
-          title: cardTitle,
-          ...(firstUrl ? { coverImageUrl: firstUrl } : {}),
-          ...(targetJumpUrl
-            ? {
-                actionUrl: targetJumpUrl,
-                actionLabel: galleryUrl ? "查看配图详情" : "查看高清原图",
-              }
-            : {}),
-        });
-
-        this.runtimeDb.record({
-          botId: connection.id,
-          kind: "im_out",
-          title: `回发配图卡片（${result.images.length} 张）`,
-          summary: `${session.chatId} · msg=${delivery.messageId ?? "-"} · ${galleryUrl ?? firstUrl ?? ""}`.trim(),
-          status: delivery.delivered ? "ok" : "error",
-          agentId: result.subagentId,
-          durationMs: finishedAt - startedAt,
-        });
-        this.emitChange("activity", connection.id);
-
-        updateJob({
-          status: "done",
-          phase: "done",
-          phaseMessage: delivery.delivered ? "生成完成，已同步配图卡片到群聊" : "生成完成",
-          subagentId: result.subagentId,
-          provider: result.provider,
-          ...(paseoUrl ? { paseoUrl } : {}),
-          finishedAt,
-          elapsedMs: finishedAt - startedAt,
-          cardDelivered: delivery.delivered,
-          messageId: delivery.messageId ?? null,
-          result: {
-            provider: result.provider,
-            relativeOutputDir: result.relativeOutputDir,
-            galleryUrl: result.galleryUrl ?? null,
-            images: result.images.map(({ filename, relativePath, url, size }) => ({
-              filename,
-              relativePath,
-              url,
-              size,
-            })),
-            archive: result.archive,
-          },
-        });
-      } catch (error) {
-        const finishedAt = Date.now();
-        updateJob({
-          status: "error",
-          phase: "error",
-          phaseMessage: "生成失败",
-          finishedAt,
-          elapsedMs: finishedAt - startedAt,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    })();
-
-    return { jobId, status: "running" };
-  }
-
-  private getStudioJobStatus(session: StudioSessionRecord, jobId: string): StudioJobSnapshot | null {
-    const job = this.studioJobs.get(jobId);
-    if (!job || job.token !== session.token) return null;
-    if (job.status === "running") {
-      return { ...job, elapsedMs: Date.now() - job.startedAt };
-    }
-    return job;
+    return this.studioService.openBotImageStudio(input);
   }
 
   listSchedules(connectionId?: string): { schedules: ScheduleEntry[] } {
@@ -2660,10 +2096,12 @@ export class Manager {
         delete draft.conversations[convKey];
       });
     }
+    const openVikingApiKey = await this.readOpenVikingApiKey(connection.id).catch(() => undefined);
     const router = new Router(() => this.daemon(), this.makeLogger(connection));
     const prepared = await router.prepare(connection, state, convKey, `${connection.name} 试聊`, {
       background: false,
       persistConversation: true,
+      ...(openVikingApiKey ? { openVikingApiKey } : {}),
     });
     const result = await this.queue.run(
       `agent:${prepared.agentId}`,
@@ -2733,10 +2171,12 @@ export class Manager {
       await state.load();
     }
     const convKey = "playground:main";
+    const openVikingApiKey = await this.readOpenVikingApiKey(connection.id).catch(() => undefined);
     const router = new Router(() => this.daemon(), this.makeLogger(connection));
     const prepared = await router.prepare(connection, state, convKey, `${connection.name} 对话`, {
       background: false,
       persistConversation: true,
+      ...(openVikingApiKey ? { openVikingApiKey } : {}),
     });
     this.emitChange("conversation_opened", connection.id);
     return { agentId: prepared.agentId };
@@ -2890,136 +2330,39 @@ export class Manager {
 
   // ---------------------------------------------------------------------------
   // Event-Driven Webhooks, Health Monitor, Config Snapshots/Templates & Paseo Admin
+  // (Delegated to cohesive ManagerOpsService)
   // ---------------------------------------------------------------------------
 
   listWebhooks(connectionId?: string) {
-    return {
-      publicBaseUrl: this.callbackServer.publicBaseUrl,
-      webhooks: this.webhooks.list(connectionId),
-    };
+    return this.opsService.listWebhooks(connectionId);
   }
 
   async upsertWebhook(input: UpsertWebhookInput) {
-    if (!this.registry.get(input.connectionId)) {
-      throw new UserFacingError("目标机器人不存在。");
-    }
-    const res = await this.webhooks.upsert(input);
-    this.emitChange("webhook_updated", input.connectionId);
-    return {
-      webhook: res.webhook,
-      url: this.callbackServer.webhookUrl(res.webhook.id),
-      ...(res.rawToken ? { rawToken: res.rawToken } : {}),
-    };
+    return this.opsService.upsertWebhook(input);
   }
 
   async deleteWebhook(id: string): Promise<{ deleted: boolean }> {
-    const existing = this.webhooks.get(id);
-    const deleted = await this.webhooks.remove(id);
-    if (deleted) this.emitChange("webhook_deleted", existing?.connectionId ?? null);
-    return { deleted };
+    return this.opsService.deleteWebhook(id);
   }
 
   async testWebhook(id: string, payload?: Record<string, unknown>) {
-    const sample = payload ?? {
-      title: "演练告警：Webhook 联调测试触发",
-      severity: "info",
-      summary: "来自控制台的手工 Webhook 联调测试，请确认已收到事件并回复收到即可。",
-      fingerprint: `test-${Date.now()}`,
-    };
-    return this.webhooks.handleIncoming(id, JSON.stringify(sample), {}, { skipAuth: true });
-  }
-
-  private async dispatchWebhook(
-    entry: import("../shared/config.ts").WebhookEntry,
-    event: NormalizedAlertEvent,
-  ): Promise<{ ok: boolean; summary?: string }> {
-    const bot = this.registry.get(entry.connectionId);
-    if (!bot || !bot.enabled) {
-      return { ok: false, summary: "目标机器人未启用或不存在" };
-    }
-    const startedAt = Date.now();
-    this.runtimeDb.record({
-      botId: bot.id,
-      kind: "webhook",
-      title: `收到告警 Webhook：${entry.name}`,
-      summary: event.title,
-      status: "info",
-    });
-
-    const botCfg = resolveBotConfig(bot.bot);
-    const rawReply = await this.runBotPrompt(bot, {
-      prompt: event.prompt,
-      conversationKey: `webhook:${entry.id}:${event.fingerprint}`,
-      title: `告警排查 · ${event.title.slice(0, 40)}`,
-      background: true,
-      persistConversation: false,
-    });
-    const safeReply = (await redactOutboundText(rawReply, botCfg.dlp)).text;
-    await this.deliverOutboundText(bot, entry.chatId, rawReply, {
-      kind: event.severity === "critical" ? "error" : event.severity === "resolved" ? "notice" : "alert",
-      title: `🚨 ${event.title}`,
-      fields: [
-        { label: "告警源", value: `${entry.name} (${entry.source})` },
-        { label: "等级", value: event.severity },
-        { label: "耗时", value: `${Math.max(1, Math.round((Date.now() - startedAt) / 1000))}s` },
-      ],
-      footer: "事件驱动 Webhook 自动排查（已过 DLP 脱敏）",
-    });
-    this.runtimeDb.record({
-      botId: bot.id,
-      kind: "webhook",
-      title: `告警自动排查完成：${entry.name}`,
-      summary: safeReply.slice(0, 200),
-      status: "ok",
-      durationMs: Date.now() - startedAt,
-    });
-    this.emitChange("webhook_ran", bot.id);
-    return { ok: true, summary: safeReply.slice(0, 200) };
+    return this.opsService.testWebhook(id, payload);
   }
 
   async getHealthStatus(refresh = false): Promise<HealthSnapshot> {
-    if (refresh || this.healthMonitor.getSnapshot().components.length === 0) {
-      return this.healthMonitor.checkOnce();
-    }
-    return this.healthMonitor.getSnapshot();
+    return this.opsService.getHealthStatus(refresh);
   }
 
   async listConfigSnapshots(limit = 30): Promise<{ snapshots: SnapshotSummary[] }> {
-    return { snapshots: await this.snapshots.list(limit) };
+    return this.opsService.listConfigSnapshots(limit);
   }
 
   async rollbackConfigSnapshot(id: string): Promise<{ rolledBack: boolean; botCount: number }> {
-    const targetDoc = await this.snapshots.load(id);
-    await this.snapshots.capture(this.registry.snapshot(), `pre-rollback:${id}`).catch(() => {});
-    await this.registry.restore(targetDoc);
-
-    // Reconcile live connections & caches with restored snapshot
-    this.spacePathCache.clear();
-    this.memoryCountCache.clear();
-    this.openVikingKeyCache.clear();
-    clearMemoryCaches();
-    const restoredIds = new Set(targetDoc.connections.map((c) => c.id));
-    for (const activeId of [...this.active.keys()]) {
-      if (!restoredIds.has(activeId)) {
-        await this.deactivate(activeId).catch(() => {});
-      }
-    }
-    for (const conn of targetDoc.connections) {
-      await this.deactivate(conn.id).catch(() => {});
-      const spacePath = await this.resolveSpacePath(conn).catch(() => null);
-      await this.scheduler.syncManagedConsolidation(conn, Boolean(spacePath)).catch(() => {});
-      if (conn.enabled) {
-        void this.activate(conn).catch(() => {});
-      }
-    }
-    this.emitChange("config_rollback", null);
-    return { rolledBack: true, botCount: targetDoc.connections.length };
+    return this.opsService.rollbackConfigSnapshot(id);
   }
 
   exportBotTemplateById(id: string): { template: Record<string, unknown> } {
-    const conn = this.registry.get(id);
-    if (!conn) throw new UserFacingError("机器人不存在。");
-    return { template: exportBotTemplate(conn) as unknown as Record<string, unknown> };
+    return this.opsService.exportBotTemplateById(id);
   }
 
   async importBotTemplateConfig(input: {
@@ -3027,37 +2370,11 @@ export class Manager {
     name?: string;
     spacePath?: string;
   }): Promise<{ connection: Connection }> {
-    const tpl = botTemplateSchema.parse(input.template);
-    const name = input.name?.trim() || `${tpl.name} (克隆)`;
-    const spacePath = input.spacePath?.trim();
-    const target: Target | null =
-      spacePath && tpl.profile
-        ? { kind: "space", path: spacePath, profile: tpl.profile }
-        : null;
-    await this.snapshots.capture(this.registry.snapshot(), `import-template:${name}`).catch(() => {});
-    const created = await this.connect({
-      channel: "internal",
-      name,
-      target,
-      policy: tpl.policy,
-      bot: {
-        ...tpl.bot,
-        ...(spacePath ? { spacePath } : {}),
-      },
-    });
-    const connection = this.registry.get(created.id);
-    if (!connection) throw new UserFacingError("导入模板后未能读取新建机器人。");
-    return { connection };
+    return this.opsService.importBotTemplateConfig(input);
   }
 
   async getPaseoOverview() {
-    const snap = await fetchPaseoOverview();
-    return {
-      projects: snap.projects as unknown as Record<string, unknown>[],
-      plugins: snap.plugins as unknown as Record<string, unknown>[],
-      agents: snap.agents as unknown as Record<string, unknown>[],
-      fetchedAt: snap.fetchedAt,
-    };
+    return this.opsService.getPaseoOverview();
   }
 
   async controlPaseoPlugin(input: {
@@ -3066,8 +2383,7 @@ export class Manager {
     directory?: string;
     source?: string;
   }): Promise<{ ok: boolean; output: string }> {
-    const res = await runPaseoPluginControl(input);
-    return { ok: res.ok, output: res.output };
+    return this.opsService.controlPaseoPlugin(input);
   }
 
   getConsoleInfo() {

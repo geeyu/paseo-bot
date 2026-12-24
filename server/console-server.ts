@@ -16,7 +16,15 @@ import type { Server as HttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Hono } from "hono";
 import { z } from "zod";
-import { spaceCapabilitiesSchema, type Connection, type ScheduleEntry, type SpaceCapabilitiesConfig } from "../shared/config.ts";
+import {
+  resolveBotConfig,
+  spaceCapabilitiesSchema,
+  type BotConfig,
+  type Connection,
+  type ScheduleEntry,
+  type SpaceCapabilitiesConfig,
+} from "../shared/config.ts";
+import { buildToolPolicyLocks, type ToolPolicyLocks } from "../shared/console-contract.ts";
 import {
   memoryCategorySchema,
   schedulesUpsertRpc,
@@ -41,6 +49,7 @@ import type { HealthSnapshot } from "./health-monitor.ts";
 import { consoleConfigPath } from "./paths.ts";
 import type { ActivityEvent, ScheduleRunRecord } from "./runtime-db.ts";
 import type { UpsertScheduleInput } from "./scheduler.ts";
+import { resolveEffectiveToolPolicy } from "./tool-policy.ts";
 import type { UpsertWebhookInput } from "./webhooks.ts";
 
 export const DEFAULT_CONSOLE_HOST = "127.0.0.1";
@@ -84,6 +93,7 @@ export interface ConsoleHandlers {
     channels: { channel: string; connections: ConnectionView[] }[];
     internalBots: ConnectionView[];
   }>;
+  getBotConfig?: (id: string) => BotConfig | null | undefined;
   saveEnabled: (id: string, enabled: boolean, revision?: number) => Promise<{ connection: Connection }>;
   listSchedules: (connectionId?: string) => { schedules: ScheduleEntry[] };
   listScheduleRuns: (options?: { scheduleId?: string; botId?: string; limit?: number }) => { runs: ScheduleRunRecord[] };
@@ -811,10 +821,33 @@ export class BotConsoleServer {
       }
     });
 
+    const resolveToolPolicyLocks = async (id: string): Promise<ToolPolicyLocks> => {
+      let botConfig: BotConfig | null | undefined;
+      if (h.getBotConfig) {
+        botConfig = h.getBotConfig(id);
+      } else {
+        const listRes = await h.list();
+        const allViews: ConnectionView[] = [
+          ...listRes.channels.flatMap((ch) => ch.connections),
+          ...listRes.internalBots,
+        ];
+        botConfig = allViews.find((v) => v.config.id === id)?.config.bot;
+      }
+      const resolvedBot = resolveBotConfig(botConfig);
+      const effectivePolicy = resolveEffectiveToolPolicy(resolvedBot);
+      return buildToolPolicyLocks(
+        effectivePolicy.profile,
+        effectivePolicy,
+        resolvedBot.knowledge.enabled ? resolvedBot.knowledge.namespaces : [],
+      );
+    };
+
     app.get("/api/bots/:id/capabilities", async (c) => {
       try {
-        const res = await h.getSpaceCapabilities(c.req.param("id"));
-        return c.json({ ok: true, ...res });
+        const id = c.req.param("id");
+        const res = await h.getSpaceCapabilities(id);
+        const toolPolicyLocks = await resolveToolPolicyLocks(id);
+        return c.json({ ok: true, ...res, toolPolicyLocks });
       } catch (err) {
         return c.json({ ok: false, error: errMsg(err) }, 400);
       }
@@ -822,10 +855,12 @@ export class BotConsoleServer {
 
     app.put("/api/bots/:id/capabilities", async (c) => {
       try {
+        const id = c.req.param("id");
         const body = (await c.req.json()) as { capabilities?: unknown };
         const capabilities = spaceCapabilitiesSchema.parse(body.capabilities ?? body);
-        const res = await h.saveSpaceCapabilities(c.req.param("id"), capabilities);
-        return c.json(res);
+        const res = await h.saveSpaceCapabilities(id, capabilities);
+        const toolPolicyLocks = await resolveToolPolicyLocks(id);
+        return c.json({ ...res, toolPolicyLocks });
       } catch (err) {
         return c.json({ ok: false, error: errMsg(err) }, 400);
       }

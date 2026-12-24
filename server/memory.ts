@@ -26,7 +26,12 @@ import { resolveBotConfig } from "../shared/config.ts";
 import type { MemoryCategory, MemoryEntry, MemoryHit, SpaceFileName, SpaceFilesSnapshot } from "../shared/contracts.ts";
 import { UserFacingError } from "../shared/errors.ts";
 import { WriteChain } from "./files.ts";
-import { loadSharedOpenVikingConfig, OpenVikingMemoryAdapter, openVikingConfigFromMemory } from "./memory-openviking.ts";
+import {
+  isOpenVikingTransientError,
+  loadSharedOpenVikingConfig,
+  OpenVikingMemoryAdapter,
+  openVikingConfigFromMemory,
+} from "./memory-openviking.ts";
 import { openVikingConfigPath, sharedMemoryRoot } from "./paths.ts";
 import { readSpaceCapabilitiesSync } from "./space-config.ts";
 import { resolveEffectiveToolPolicy } from "./tool-policy.ts";
@@ -699,6 +704,7 @@ export async function searchSpaceMemory(
     limit?: number;
     sharedRoot?: string;
     openViking?: { botId: string; memory: BotMemoryConfig; apiKey?: string };
+    strictOpenViking?: boolean;
   },
 ): Promise<MemoryHit[]> {
   const limit = Math.max(1, Math.min(30, options.limit ?? 10));
@@ -709,12 +715,20 @@ export async function searchSpaceMemory(
   const trimmed = options.query.trim();
 
   // Unified ByteDance OpenViking backend: both private bot namespace and shared knowledge namespace
-  // query OpenViking directly (local Orama engine remains preserved for `backend === "local"` downgrade).
+  // query OpenViking directly, gracefully falling back to local Orama SSOT when OpenViking is
+  // unreachable/offline/5xx/timed-out (unless caller explicitly requests `strictOpenViking`).
   if (options.openViking && options.openViking.memory.backend === "openviking") {
     const adapter = new OpenVikingMemoryAdapter(
       openVikingConfigFromMemory(options.openViking.botId, options.openViking.memory, options.openViking.apiKey),
     );
-    return adapter.search(trimmed, limit, { includeShared, scope });
+    try {
+      return await adapter.search(trimmed, limit, { includeShared, scope });
+    } catch (error) {
+      if (options.strictOpenViking || !isOpenVikingTransientError(error)) {
+        throw error;
+      }
+      // Degrade gracefully to local Markdown + Orama index when OpenViking is unavailable.
+    }
   }
 
   return searchLocalOrama(spaceRoot, {

@@ -11,15 +11,14 @@
  *
  * Uses ONLY the built-in `CallbackServer` media store (never third-party OSS/COS).
  */
-import { createHash, randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { copyFile, lstat, mkdir, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, extname, isAbsolute, join, resolve, sep } from "node:path";
 import type { Connection } from "../shared/config.ts";
 import { UserFacingError } from "../shared/errors.ts";
 import { waitForTask } from "./agents.ts";
-import type { MediaPublisher } from "./callback-server.ts";
+import type { MediaPublisher } from "./media/publisher-types.ts";
 import type { PaseoApi } from "./paseo-types.ts";
 
 export const DEFAULT_GEMINI_IMAGE_PROVIDER = "antigravity/gemini-helium";
@@ -40,6 +39,8 @@ export interface GenerateImageSubagentInput {
   bundleName?: string;
   provider?: string;
   referenceImages?: string[];
+  /** Optional non-privileged Paseo mode override (`full-access` is strictly rejected). */
+  modeId?: string;
   /** Optional back-link to the Studio session so the gallery page can offer a "继续生图" link. */
   studioUrl?: string;
   /** Keep the spawned Gemini subagent visible in Paseo's main agent list (non-background & unarchived). Defaults to true. */
@@ -91,6 +92,17 @@ export interface ImageSubagentDeps {
   onProgress?: (event: ImageSubagentProgress) => void;
   signal?: AbortSignal;
   log?: (level: "info" | "warn" | "error", message: string) => void;
+}
+
+/** Reject privileged subagent modes (`full-access`) while allowing omitted or non-privileged modes. */
+export function normalizeSubagentModeId(raw?: string | null): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const lowered = trimmed.toLowerCase();
+  if (lowered === "full-access" || lowered === "full_access") {
+    throw new UserFacingError("生图子 Agent 禁止使用 full-access 权限模式。");
+  }
+  return trimmed;
 }
 
 /** Strictly enforce the Gemini provider allowlist so untrusted group input cannot pivot providers. */
@@ -222,35 +234,35 @@ export function parseReturnedImagePaths(reply: string): string[] {
   return found;
 }
 
-async function resolveOrCreateSpaceWorkspace(
+async function resolveOrCreateIsolatedOutputWorkspace(
   api: PaseoApi,
   bot: Connection,
-  spacePath: string,
+  outputDir: string,
+  runId: string,
+  slug: string,
 ): Promise<ReturnType<PaseoApi["workspaces"]["ref"]>> {
-  const normalized = resolve(spacePath).replace(/\/+$/, "");
-  try {
-    const listed = await api.workspaces.list();
-    const existing = (listed?.entries ?? []).find((entry) => {
-      const ws = entry as { id?: string; workspaceDirectory?: string | null; archivingAt?: string | null };
-      return (
-        Boolean(ws.id) &&
-        !ws.archivingAt &&
-        typeof ws.workspaceDirectory === "string" &&
-        resolve(ws.workspaceDirectory).replace(/\/+$/, "") === normalized
-      );
-    }) as { id?: string } | undefined;
-    if (existing?.id) return api.workspaces.ref(existing.id);
-  } catch {
-    // Fall through to idempotent workspace creation.
+  const normalized = resolve(outputDir).replace(/\/+$/, "");
+  if (typeof api.workspaces.list === "function") {
+    try {
+      const listed = await api.workspaces.list();
+      const existing = (listed?.entries ?? []).find((entry) => {
+        const ws = entry as { id?: string; workspaceDirectory?: string | null; archivingAt?: string | null };
+        return (
+          Boolean(ws.id) &&
+          !ws.archivingAt &&
+          typeof ws.workspaceDirectory === "string" &&
+          resolve(ws.workspaceDirectory).replace(/\/+$/, "") === normalized
+        );
+      }) as { id?: string } | undefined;
+      if (existing?.id) return api.workspaces.ref(existing.id);
+    } catch {
+      // Fall through to idempotent isolated workspace creation.
+    }
   }
 
-  const slug = createHash("sha256")
-    .update(`${bot.id}:space:${normalized}`)
-    .digest("hex")
-    .slice(0, 10);
   return api.workspaces.create({
-    idempotencyKey: `im-space-wks:${bot.id}:${slug}`,
-    title: `${bot.name} · ${basename(normalized) || "space"}`,
+    idempotencyKey: `im-imgwork:${bot.id}:${runId}`,
+    title: `${bot.name} · 生图隔离区 · ${slug}`,
     source: { kind: "directory", path: normalized },
   });
 }
@@ -280,6 +292,7 @@ export async function runGeminiImageSubagent(
   if (!prompt) throw new UserFacingError("生图描述（prompt）不能为空。");
 
   const provider = normalizeGeminiImageProvider(input.provider);
+  const safeModeId = normalizeSubagentModeId(input.modeId);
   const count = Math.max(1, Math.min(MAX_COUNT, Math.trunc(input.count ?? 1)));
   const aspectRatio: ImageAspectRatio = input.aspectRatio ?? "16:9";
   const slug = sanitizeBundleSlug(input.bundleName || prompt.slice(0, 24));
@@ -317,14 +330,14 @@ export async function runGeminiImageSubagent(
   });
 
   const api = await deps.daemon();
-  const workspace = await resolveOrCreateSpaceWorkspace(api, bot, spacePath);
+  const workspace = await resolveOrCreateIsolatedOutputWorkspace(api, bot, outputDir, runId, slug);
 
   const agent = await workspace.agents.create({
     idempotencyKey: `im-imggen-${bot.id}-${runId}`,
     background: !visibleInPaseo,
     config: {
       provider,
-      modeId: "full-access",
+      ...(safeModeId ? { modeId: safeModeId } : {}),
       thinkingOptionId: "low",
       systemPrompt: SUBAGENT_SYSTEM_PROMPT,
     },

@@ -464,3 +464,28 @@ PASEO_HOME=$T paseo daemon stop --home $T
 3. **配套 Agent Skill 与双语说明**：新增 `skills/paseo-bot/SKILL.md`，重写双语 `README.md` / `README.zh-CN.md` / `OVERVIEW.md` / `OVERVIEW.zh-CN.md`，明确版本前提、安装验收命令、微信/知音楼/飞书/QQ/本地 Space 所需账号凭据清单与内置 Bot Console 架构分工。
 
 **验证**：新增 `tests/compat.test.ts` 验证 SemVer 比较、manifest/package 单一事实源一致与 `scripts/doctor.mjs --json`；在干净临时目录通过 `git archive` + `npm ci --omit=dev --ignore-scripts` 验证开箱构建，运行 `npm run check:all` 全绿且全仓与提交历史脱敏扫描 0 命中。
+
+## 5.29 架构分层演进、存储收敛与多渠道纵深加固
+
+**现象**：此前审查暴露出的中长期结构债务集中在四处：
+1. **流式与生图安全纵深**：append-only 流式卡片若遇到被分片劈开的密钥/路径，缺跨块滞留缓冲存在前缀透出风险；`image-subagent` 以 `modeId: "full-access"` 跑在完整 `spacePath` 工作区上，提示词注入面偏大。
+2. **渠道体验与恢复毛刺**：微信纯文本直接发原生 Markdown（`**`/`##`/表格）可读性差；飞书 `streamContent` 逐块直打 `updateCardById` 易触发高频限流；渠道瞬断自愈后缺少统一 `onReady` 钩子清理错误并触发延后补跑；OpenViking 离线时记忆检索直接抛错未自动回退本地 Orama；`Router.prepare` 未透传单机器人 `openVikingApiKey`。
+3. **上帝对象、依赖倒置与存储碎片**：`Manager`（3,087 行）与 `CallbackServer`（1,343 行）职责过重；核心模块反向依赖 `channels/yach/cards.ts` 且与 `image-subagent` 存在循环依赖；`schedules.json` / `webhooks.json` 未收口进 SQLite WAL，`openviking.json` / `callback.json` 仍存明文密钥；`memory-openviking.ts` 残留硬编码个人文件名标签。
+4. **控制台权限透明度**：Bot Console 未显式标出受安全档位（如 `ops_triage_readonly`）锁定的内置能力开关与知识库命名空间上限。
+
+**根因**：快速迭代阶段把运行态存储、媒体托管与多子系统编排集中堆在核心文件里，缺少跨端共享契约、叶子类型层与渠道级流控抽象。
+
+**修复**：
+1. **安全纵深与多渠道体感精修**：
+   - `server/stream-relay.ts` 新增 `computeDlpSafeCutoff()` 流式 DLP 跨块滞留缓冲（按 PEM/敏感头/长令牌与 48–64 字符边界滞留，分段与 `finalize()` 完整刷出，未启用 DLP 时零延迟）。
+   - `server/image-subagent.ts` 彻底移除 `modeId: "full-access"`（显式拒绝高权模式），并将子 Agent 工作区严格隔离至当次生成的 `outputDir`（仅含显式拷贝的 `refs/`，零访问上级 Space 文件）。
+   - 新增 `server/format/plain-markdown.ts`，微信出站自动清洗标题、粗斜体、链接、引用、表格（完整保护代码块、`snake_case` 与算术表达式）；飞书 `streamContent` 增加 latest-wins 合并节流（默认 220ms，首包零延迟，`streamFinish`/`streamAbort`/`stop` 立即清定时器防旧包覆写）。
+   - `AdapterContext` 新增 `onReady` 钩子并接入微信/飞书/知音楼/QQ，`Manager` 在就绪与瞬断恢复时自动清错误、恢复在途任务并调用 `Scheduler.notifyConnectionReady` 触发延后补跑；`searchSpaceMemory` 在 OpenViking 瞬时离线/5xx 时自动降级本地 Orama；`Router.prepare` 全链路透传 `openVikingApiKey`。
+2. **架构拆解、破循环与存储三层收敛**：
+   - 抽离叶子层 `server/media/publisher-types.ts` 与平台无关 `server/media/markdown-images.ts`，切断核心层与 `channels/yach/*`、`callback-server.ts` 间全部反向与循环导入。
+   - 拆分 `CallbackServer`（`callback-config.ts` + `callback-media.ts` + 瘦身后的 `callback-server.ts`）与 `Manager`（`manager-space.ts` + `manager-memory.ts` + `manager-studio.ts` + `manager-ops.ts`）。
+   - `RuntimeDb` 新增 `schedules`、`webhooks` 与 `runtime_meta` 事务表，`Scheduler`/`WebhookManager` 自动将旧 JSON 一次性无损迁入 `runtime.sqlite` WAL；`SecretStore` 新增 `readGlobal/writeGlobal/deleteGlobal`（`0o600`），启动与保存时自动将 `openviking.json` API Key 与 `callback.json` HMAC Secret 迁入 `SecretStore` 并抹除明文；移除 `memory-openviking.ts` 硬编码个人文件名映射。
+3. **共享契约与权限上限透出**：
+   - 新增纯共享契约 `shared/console-contract.ts`；`BotConsoleServer` 在 `GET/PUT /api/bots/:id/capabilities` 透出 `toolPolicyLocks`（含锁定开关与知识库前缀上限）。
+
+**验证**：新增 `tests/channel-ux-evolution.test.ts`、`tests/security-evolution.test.ts`、`tests/storage-evolution.test.ts` 共 25+ 项回归测试；`npm run check:all`（含脱敏守卫、运行时边界检查与文档守卫）全绿并完成插件重载实测。

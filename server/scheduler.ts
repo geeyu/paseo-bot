@@ -17,6 +17,7 @@ import { resolveBotConfig, scheduleEntrySchema } from "../shared/config.ts";
 import { UserFacingError } from "../shared/errors.ts";
 import { atomicWrite, readJson, WriteChain } from "./files.ts";
 import { schedulesPath } from "./paths.ts";
+import type { RuntimeDb } from "./runtime-db.ts";
 
 const scheduleStoreSchema = z
   .object({
@@ -155,6 +156,8 @@ export function validateAndPreviewTrigger(trigger: ScheduleTrigger): string | nu
 
 export class Scheduler {
   private readonly path: string;
+  private readonly db?: RuntimeDb;
+  private readonly deferCatchUp: boolean;
   private readonly execute: (entry: ScheduleEntry) => Promise<ScheduleRunOutcome>;
   private readonly onChange: (connectionId: string, reason: string) => void;
   private readonly onRunComplete: (event: ScheduleRunCompleteEvent) => void;
@@ -162,15 +165,21 @@ export class Scheduler {
   private readonly chain = new WriteChain();
   private readonly jobs = new Map<string, Cron>();
   private readonly catchUpTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly pendingCatchUps = new Map<string, ScheduleEntry>();
+  private readonly readyConnections = new Set<string>();
   private readonly runningIds = new Set<string>();
   private readonly consecutiveErrorCounts = new Map<string, number>();
+  private catchUpFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   private entries: ScheduleEntry[] = [];
   private started = false;
   private readonly misfireWindowMs = 24 * 60 * 60_000;
   private readonly catchUpDelayMs: number;
+  private readonly readyCatchUpDelayMs: number;
 
   constructor(options: {
     path?: string;
+    db?: RuntimeDb;
+    deferCatchUp?: boolean;
     execute: (entry: ScheduleEntry) => Promise<ScheduleRunOutcome>;
     onChange?: (connectionId: string, reason: string) => void;
     onRunComplete?: (event: ScheduleRunCompleteEvent) => void;
@@ -178,19 +187,58 @@ export class Scheduler {
     catchUpDelayMs?: number;
   }) {
     this.path = options.path ?? schedulesPath();
+    this.db = options.db;
+    this.deferCatchUp = Boolean(options.deferCatchUp);
     this.execute = options.execute;
     this.onChange = options.onChange ?? (() => {});
     this.onRunComplete = options.onRunComplete ?? (() => {});
     this.log = options.log ?? (() => {});
     this.catchUpDelayMs = options.catchUpDelayMs ?? 5_000;
+    this.readyCatchUpDelayMs = options.catchUpDelayMs !== undefined ? Math.min(options.catchUpDelayMs, 1_500) : 1_500;
   }
 
   async load(): Promise<void> {
-    const stored = await readJson(this.path, scheduleStoreSchema.parse);
-    this.entries = stored?.schedules ?? [];
+    if (this.db) {
+      const rawRows = this.db.listSchedulesRaw();
+      const parsed: ScheduleEntry[] = [];
+      for (const raw of rawRows) {
+        try {
+          const result = scheduleEntrySchema.safeParse(JSON.parse(raw));
+          if (result.success) {
+            parsed.push(result.data);
+          } else {
+            this.log("warn", `跳过损坏的 SQLite 定时任务记录：${result.error.message}`);
+          }
+        } catch (error) {
+          this.log("warn", `跳过无法解析的 SQLite 定时任务 JSON：${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      if (rawRows.length === 0 && !this.db.getMeta("schedules_migrated")) {
+        const legacy = await readJson(this.path, scheduleStoreSchema.parse).catch((error) => {
+          this.log("warn", `读取旧版 schedules.json 失败，已跳过自动导入：${error instanceof Error ? error.message : String(error)}`);
+          return undefined;
+        });
+        if (legacy?.schedules.length) {
+          this.entries = legacy.schedules;
+          await this.persist();
+          this.log("info", `已从旧版 schedules.json 自动导入 ${this.entries.length} 条定时任务到 SQLite`);
+        } else {
+          this.entries = [];
+        }
+      } else {
+        this.entries = parsed;
+      }
+    } else {
+      const stored = await readJson(this.path, scheduleStoreSchema.parse);
+      this.entries = stored?.schedules ?? [];
+    }
+
     this.started = true;
     for (const entry of this.entries) {
       this.arm(entry);
+    }
+    if (this.deferCatchUp && this.pendingCatchUps.size > 0) {
+      this.armCatchUpFallbackTimer();
     }
   }
 
@@ -204,7 +252,74 @@ export class Scheduler {
       clearTimeout(timer);
     }
     this.catchUpTimers.clear();
+    this.pendingCatchUps.clear();
+    this.readyConnections.clear();
+    if (this.catchUpFallbackTimer) {
+      clearTimeout(this.catchUpFallbackTimer);
+      this.catchUpFallbackTimer = null;
+    }
     this.consecutiveErrorCounts.clear();
+  }
+
+  /** Notify scheduler that a channel connection is ready to receive deferred missed one-shot catchups. */
+  notifyConnectionReady(connectionId: string): void {
+    this.readyConnections.add(connectionId);
+    if (!this.started) return;
+    for (const [id, entry] of [...this.pendingCatchUps.entries()]) {
+      if (entry.connectionId !== connectionId) continue;
+      this.pendingCatchUps.delete(id);
+      const current = this.entries.find((item) => item.id === id);
+      if (!current || !current.enabled || current.lastRunAt) continue;
+      this.log("info", `通道已就绪，触发补发定时任务「${current.name}」`);
+      this.scheduleCatchUp(current, this.readyCatchUpDelayMs);
+    }
+    if (this.pendingCatchUps.size === 0 && this.catchUpFallbackTimer) {
+      clearTimeout(this.catchUpFallbackTimer);
+      this.catchUpFallbackTimer = null;
+    }
+  }
+
+  /** Flush any remaining deferred missed one-shot catchups (e.g. safety fallback for connections that never signaled ready). */
+  flushDeferredCatchUps(): void {
+    if (this.catchUpFallbackTimer) {
+      clearTimeout(this.catchUpFallbackTimer);
+      this.catchUpFallbackTimer = null;
+    }
+    if (!this.started) {
+      this.pendingCatchUps.clear();
+      return;
+    }
+    for (const [id] of [...this.pendingCatchUps.entries()]) {
+      this.pendingCatchUps.delete(id);
+      const current = this.entries.find((item) => item.id === id);
+      if (!current || !current.enabled || current.lastRunAt) continue;
+      this.log("info", `兜底补发延迟的定时任务「${current.name}」`);
+      this.scheduleCatchUp(current, this.readyCatchUpDelayMs);
+    }
+  }
+
+  private armCatchUpFallbackTimer(): void {
+    if (this.catchUpFallbackTimer) {
+      clearTimeout(this.catchUpFallbackTimer);
+      this.catchUpFallbackTimer = null;
+    }
+    if (!this.started || !this.deferCatchUp || this.pendingCatchUps.size === 0) return;
+    const timer = setTimeout(() => {
+      this.catchUpFallbackTimer = null;
+      this.flushDeferredCatchUps();
+    }, 30_000);
+    timer.unref?.();
+    this.catchUpFallbackTimer = timer;
+  }
+
+  private scheduleCatchUp(entry: ScheduleEntry, delayMs: number): void {
+    if (this.catchUpTimers.has(entry.id)) return;
+    const timer = setTimeout(() => {
+      this.catchUpTimers.delete(entry.id);
+      void this.triggerRun(entry.id, "catchup");
+    }, delayMs);
+    timer.unref?.();
+    this.catchUpTimers.set(entry.id, timer);
   }
 
   list(connectionId?: string): ScheduleEntry[] {
@@ -227,7 +342,7 @@ export class Scheduler {
     const live = this.jobs.get(entry.id);
     if (live) return live.nextRun()?.toISOString() ?? null;
     if (entry.trigger.type === "once") {
-      if (this.catchUpTimers.has(entry.id)) return entry.trigger.runAt;
+      if (this.catchUpTimers.has(entry.id) || this.pendingCatchUps.has(entry.id)) return entry.trigger.runAt;
       const dt = new Date(entry.trigger.runAt);
       if (Number.isNaN(dt.getTime()) || dt.getTime() <= Date.now()) return null;
       return dt.toISOString();
@@ -250,6 +365,7 @@ export class Scheduler {
       clearTimeout(timer);
       this.catchUpTimers.delete(id);
     }
+    this.pendingCatchUps.delete(id);
   }
 
   private arm(entry: ScheduleEntry): void {
@@ -265,13 +381,16 @@ export class Scheduler {
       if (overdueMs >= 0) {
         // Catch up unexecuted one-shot reminders missed during sleep/restart within 24h.
         if (!entry.lastRunAt && overdueMs <= this.misfireWindowMs) {
-          this.log("info", `定时任务「${entry.name}」在休眠/重启期间错过触发点（延迟 ${Math.round(overdueMs / 1000)}s），立即补发`);
-          const timer = setTimeout(() => {
-            this.catchUpTimers.delete(entry.id);
-            void this.triggerRun(entry.id, "catchup");
-          }, this.catchUpDelayMs);
-          timer.unref?.();
-          this.catchUpTimers.set(entry.id, timer);
+          if (this.deferCatchUp && !this.readyConnections.has(entry.connectionId)) {
+            this.log("info", `定时任务「${entry.name}」在休眠/重启期间错过触发点（延迟 ${Math.round(overdueMs / 1000)}s），等待通道就绪后补发`);
+            this.pendingCatchUps.set(entry.id, entry);
+            if (!this.catchUpFallbackTimer) {
+              this.armCatchUpFallbackTimer();
+            }
+          } else {
+            this.log("info", `定时任务「${entry.name}」在休眠/重启期间错过触发点（延迟 ${Math.round(overdueMs / 1000)}s），立即补发`);
+            this.scheduleCatchUp(entry, this.deferCatchUp ? this.readyCatchUpDelayMs : this.catchUpDelayMs);
+          }
         }
         return;
       }
@@ -300,7 +419,20 @@ export class Scheduler {
   }
 
   private persist(): Promise<void> {
-    return this.chain.run(() => atomicWrite(this.path, { version: 1, schedules: this.entries }));
+    return this.chain.run(async () => {
+      if (this.db) {
+        this.db.replaceSchedulesRaw(
+          this.entries.map((entry) => ({
+            id: entry.id,
+            connectionId: entry.connectionId,
+            json: JSON.stringify(entry),
+            updatedAt: entry.updatedAt,
+          })),
+        );
+        return;
+      }
+      await atomicWrite(this.path, { version: 1, schedules: this.entries });
+    });
   }
 
   async upsert(input: UpsertScheduleInput): Promise<ScheduleEntry> {

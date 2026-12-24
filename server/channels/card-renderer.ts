@@ -2,7 +2,7 @@
  * Shared Cross-Channel Card Renderer & Markdown Image Extractor (Capability Negotiation).
  *
  * Eliminates duplicated card/image rendering across Feishu, QQ, WeChat, and Yach:
- *   - Reuses `extractMarkdownImages` from `yach/cards.ts` as single parser SSOT.
+ *   - Reuses `extractMarkdownImages` from `media/markdown-images.ts` as single parser SSOT.
  *   - Builds native Feishu Interactive Card 2.0 (`schema: "2.0"`) with themed header,
  *     structured fields, Markdown body, link button, and note footer.
  *   - Renders clean structured text cards for channels without native JSON cards (QQ / WeChat).
@@ -21,7 +21,7 @@ import {
   extractMarkdownImages,
   prepareOutboundImages,
   type ExtractedMarkdownImage,
-} from "./yach/cards.ts";
+} from "../media/markdown-images.ts";
 
 export { extractMarkdownImages, prepareOutboundImages, type ExtractedMarkdownImage };
 

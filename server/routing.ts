@@ -23,6 +23,7 @@ export interface PrepareOptions {
   background?: boolean;
   extraLabels?: Record<string, string>;
   persistConversation?: boolean;
+  openVikingApiKey?: string;
 }
 
 /** Resolve effective routing target: explicit conversation binding > bot default Space target. */
@@ -290,6 +291,7 @@ export class Router {
       botName: config.name,
       channel: config.channel,
       baseSystemPrompt: profile.systemPrompt,
+      ...(options?.openVikingApiKey ? { openVikingApiKey: options.openVikingApiKey } : {}),
     }).catch(() => profile.systemPrompt);
 
     const labels: Record<string, string> = {

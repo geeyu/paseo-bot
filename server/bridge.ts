@@ -13,7 +13,8 @@ import {
   type BlockingPermissionRequest,
   type ParsedQuestion,
 } from "./agents.ts";
-import type { CallbackContext, CardActionSpec, MediaPublisher } from "./callback-server.ts";
+import type { CallbackContext, CardActionSpec } from "./callback-server.ts";
+import type { MediaPublisher } from "./media/publisher-types.ts";
 import {
   deliverCollectedImages,
   prepareOutboundImages,
@@ -208,6 +209,8 @@ export interface BridgeDeps {
   mediaPublisher?: MediaPublisher | null;
   /** Optional resolver for the bot's Space root directory (used to resolve relative image paths). */
   resolveSpacePath?: () => string | null;
+  /** Optional resolver for this bot's OpenViking API key (forwarded into Router.prepare). */
+  readOpenVikingApiKey?: () => Promise<string | undefined>;
   /** Optional handler to open the interactive sidebar Image Studio card (`/生图` / `/studio`). */
   openImageStudio?: (input: { chatId: string; initialPrompt?: string }) => Promise<{
     delivered: boolean;
@@ -911,11 +914,13 @@ export class Bridge {
   ): Promise<string> {
     const api = await this.deps.daemon();
     if (!job.agentId) {
+      const openVikingApiKey = await this.deps.readOpenVikingApiKey?.().catch(() => undefined);
       const prepared = await this.router.prepare(
         this.deps.config(),
         this.deps.state,
         job.conversationKey,
         "",
+        openVikingApiKey ? { openVikingApiKey } : undefined,
       );
       job = this.deps.state.updateJob(job.messageId, { agentId: prepared.agentId, routeKey: job.conversationKey }) ?? job;
     }

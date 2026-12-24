@@ -25,6 +25,10 @@ export interface AdapterContext<C extends Connection = Connection> {
   onMessage: (message: NormalizedMessage) => void;
   onGroups: (events: GroupMembershipEvent[]) => void;
   onError: (error: Error) => void;
+  /** Fired when the channel completes initial handshake or recovers from a
+   * transient disconnect/error so Manager can clear stale errors and flush
+   * deferred catchups/orphans. */
+  onReady?: () => void;
   /** Persist server-derived identity fields (e.g. botUserId/username) back to
    * the connection config after a successful handshake. */
   updateConfig?: (fields: Partial<Connection>) => Promise<void>;

@@ -148,6 +148,26 @@ export class RuntimeDb {
         ON schedule_runs (schedule_id, started_at DESC);
       CREATE INDEX IF NOT EXISTS idx_sched_runs_bot_time
         ON schedule_runs (bot_id, started_at DESC);
+      CREATE TABLE IF NOT EXISTS schedules (
+        id TEXT PRIMARY KEY,
+        connection_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_schedules_conn
+        ON schedules (connection_id);
+      CREATE TABLE IF NOT EXISTS webhooks (
+        id TEXT PRIMARY KEY,
+        connection_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_webhooks_conn
+        ON webhooks (connection_id);
+      CREATE TABLE IF NOT EXISTS runtime_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
     `);
     this.db = db;
     return db;
@@ -457,6 +477,99 @@ export class RuntimeDb {
       durationMs: row.duration_ms,
       createdAt: row.created_at,
     }));
+  }
+
+  getMeta(key: string): string | null {
+    if (this.closed) return null;
+    const db = this.open();
+    const row = db
+      .prepare(`SELECT value FROM runtime_meta WHERE key = ?`)
+      .get(key) as { value: string } | undefined;
+    return row ? row.value : null;
+  }
+
+  setMeta(key: string, value: string): void {
+    if (this.closed) return;
+    const db = this.open();
+    db.prepare(`INSERT OR REPLACE INTO runtime_meta (key, value) VALUES (?, ?)`).run(key, value);
+  }
+
+  listSchedulesRaw(): string[] {
+    if (this.closed) return [];
+    const db = this.open();
+    const rows = db
+      .prepare(`SELECT payload_json FROM schedules ORDER BY rowid ASC`)
+      .all() as Array<{ payload_json: string }>;
+    return rows.map((row) => row.payload_json);
+  }
+
+  replaceSchedulesRaw(
+    rows: Array<{ id: string; connectionId: string; json: string; updatedAt: string }>,
+  ): void {
+    if (this.closed) return;
+    const db = this.open();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.prepare("DELETE FROM schedules").run();
+      const insert = db.prepare(
+        `INSERT INTO schedules (id, connection_id, payload_json, updated_at)
+         VALUES (?, ?, ?, ?)`,
+      );
+      for (const row of rows) {
+        insert.run(row.id, row.connectionId, row.json, row.updatedAt);
+      }
+      db.prepare(`INSERT OR REPLACE INTO runtime_meta (key, value) VALUES (?, ?)`).run(
+        "schedules_migrated",
+        "1",
+      );
+      db.exec("COMMIT");
+    } catch (error) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback failure if transaction is not active
+      }
+      throw error;
+    }
+  }
+
+  listWebhooksRaw(): string[] {
+    if (this.closed) return [];
+    const db = this.open();
+    const rows = db
+      .prepare(`SELECT payload_json FROM webhooks ORDER BY rowid ASC`)
+      .all() as Array<{ payload_json: string }>;
+    return rows.map((row) => row.payload_json);
+  }
+
+  replaceWebhooksRaw(
+    rows: Array<{ id: string; connectionId: string; json: string; updatedAt: string }>,
+  ): void {
+    if (this.closed) return;
+    const db = this.open();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.prepare("DELETE FROM webhooks").run();
+      const insert = db.prepare(
+        `INSERT INTO webhooks (id, connection_id, payload_json, updated_at)
+         VALUES (?, ?, ?, ?)`,
+      );
+      for (const row of rows) {
+        insert.run(row.id, row.connectionId, row.json, row.updatedAt);
+      }
+      db.prepare(`INSERT OR REPLACE INTO runtime_meta (key, value) VALUES (?, ?)`).run(
+        "webhooks_migrated",
+        "1",
+      );
+      db.exec("COMMIT");
+    } catch (error) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback failure if transaction is not active
+      }
+      throw error;
+    }
   }
 
   clearBot(botId: string): void {

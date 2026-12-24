@@ -14,7 +14,7 @@ import { resolveBotConfig, scheduleKindSchema } from "../shared/config.ts";
 import { memoryCategorySchema } from "../shared/contracts.ts";
 import type { OutboundCardField, OutboundCardKind, OutboundCardStyle } from "../shared/model.ts";
 import type { A2aRouter } from "./a2a.ts";
-import type { MediaPublisher } from "./callback-server.ts";
+import type { MediaPublisher } from "./media/publisher-types.ts";
 import {
   DEFAULT_GEMINI_IMAGE_PROVIDER,
   normalizeGeminiImageProvider,

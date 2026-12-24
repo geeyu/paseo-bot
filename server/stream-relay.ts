@@ -1,17 +1,95 @@
 import type { BotDlpConfig } from "../shared/config.ts";
-import type { MediaPublisher } from "./callback-server.ts";
+import { redactStreamChunkSync } from "./dlp.ts";
 import {
   findPendingImageTokenStart,
   prepareOutboundImages,
   type ExtractedMarkdownImage,
-} from "./channels/yach/cards.ts";
-import { redactStreamChunkSync } from "./dlp.ts";
+} from "./media/markdown-images.ts";
+import type { MediaPublisher } from "./media/publisher-types.ts";
 import type { PaseoAgentHandle } from "./paseo-types.ts";
 import type { ProgressSink } from "./progress.ts";
 
 const DEFAULT_FLUSH_INTERVAL_MS = 80;
 const DEFAULT_FLUSH_MIN_CHARS = 12;
 const READY_TIMEOUT_MS = 2_000;
+
+const DLP_BOUNDARY_LOOKBACK_CHARS = 64;
+const DLP_FALLBACK_HOLDBACK_CHARS = 48;
+const DLP_SENSITIVE_LINE_MAX_HOLDBACK = 512;
+const DLP_PEM_MAX_HOLDBACK = 16_384;
+
+const DLP_BOUNDARY_CHAR_RE = /[\s，。！？；：、（）【】《》“”‘’]/;
+const DLP_SENSITIVE_LINE_PREFIX_RE =
+  /(?<![A-Za-z0-9_])(?:authorization|cookie|app_?secret|client_secret|access_key_secret|raw_token|access_token|refresh_token|api_?key|password|passwd|db_password)\b/i;
+const DLP_LONG_TOKEN_START_RE =
+  /(?:whk_|sk-(?:proj-|ant-|live-|test-)?|kw_|(?:ghp|gho|ghu|ghs|ghr)_|LTAI|AKIA|eyJ|(?:mysql|postgres|postgresql|mongodb|redis|amqp)(?:\+[a-z]+)?:\/\/|(?:file:\/\/)?\/(?:Users|home)\/)/g;
+const DLP_PATH_TERMINATOR_RE = /[\s"'`<>)\]},;]/;
+const DLP_TOKEN_TERMINATOR_RE = /[\s"'`<>()\[\]{},;，。！？；：、（）【】《》“”‘’]/;
+const DLP_PEM_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY-----/;
+
+/**
+ * Compute the largest prefix length of `text` that is safe to sanitize and flush
+ * mid-stream when DLP is enabled, holding back any trailing incomplete secret
+ * token, host path (`/home/<user>/...`), header/kv-secret line, or PEM block
+ * so patterns split across streaming chunk seams never leak onto append-only cards.
+ */
+export function computeDlpSafeCutoff(text: string): number {
+  if (!text) return 0;
+  let cutoff = text.length;
+
+  // 1. Hold back an unclosed PEM private key block (may span multiple lines).
+  const pemBegin = text.lastIndexOf("-----BEGIN");
+  if (pemBegin >= 0 && text.length - pemBegin <= DLP_PEM_MAX_HOLDBACK) {
+    if (!DLP_PEM_END_RE.test(text.slice(pemBegin))) {
+      cutoff = Math.min(cutoff, pemBegin);
+    }
+  }
+
+  // 2. Hold back an incomplete line containing a sensitive header or kv-secret prefix
+  //    (e.g. `Authorization: Bearer ...`, `Cookie: ...`, `appSecret=...`) until `\n` or finalize.
+  const lastNl = text.lastIndexOf("\n");
+  const currentLine = text.slice(lastNl + 1);
+  if (currentLine && currentLine.length <= DLP_SENSITIVE_LINE_MAX_HOLDBACK) {
+    const match = DLP_SENSITIVE_LINE_PREFIX_RE.exec(currentLine);
+    if (match) {
+      cutoff = Math.min(cutoff, lastNl + 1 + match.index);
+    }
+  }
+
+  // 3. Hold back any active long secret token, DSN, or host path in the trailing window
+  //    (even when longer than 64 chars) until terminated by a delimiter or finalize.
+  const scanStart = Math.max(0, text.length - DLP_SENSITIVE_LINE_MAX_HOLDBACK);
+  const tailWindow = text.slice(scanStart);
+  DLP_LONG_TOKEN_START_RE.lastIndex = 0;
+  let tokMatch: RegExpExecArray | null;
+  while ((tokMatch = DLP_LONG_TOKEN_START_RE.exec(tailWindow)) !== null) {
+    const absStart = scanStart + tokMatch.index;
+    if (absStart >= cutoff) break;
+    const afterStart = text.slice(absStart + tokMatch[0].length);
+    const isPath = /^(?:file:\/\/)?\/(?:Users|home)\//i.test(tokMatch[0]);
+    const termRe = isPath ? DLP_PATH_TERMINATOR_RE : DLP_TOKEN_TERMINATOR_RE;
+    if (!termRe.test(afterStart)) {
+      cutoff = Math.min(cutoff, absStart);
+      break;
+    }
+  }
+
+  // 4. General trailing boundary window: hold back to the last whitespace / newline /
+  //    CJK punctuation boundary within the last 64 chars, or keep a 48-char tail buffer
+  //    when no boundary exists, so partial prefixes (`whk_`, `sk-`, `file:///ho`, PII)
+  //    never flush prematurely across chunk seams.
+  const lookbackStart = Math.max(0, text.length - DLP_BOUNDARY_LOOKBACK_CHARS);
+  let boundaryCutoff = Math.max(0, text.length - DLP_FALLBACK_HOLDBACK_CHARS);
+  for (let i = text.length - 1; i >= lookbackStart; i -= 1) {
+    if (DLP_BOUNDARY_CHAR_RE.test(text[i]!)) {
+      boundaryCutoff = i + 1;
+      break;
+    }
+  }
+  cutoff = Math.min(cutoff, boundaryCutoff);
+
+  return Math.max(0, cutoff);
+}
 
 const PROTOCOL_PLACEHOLDERS = [
   "[system: empty message content sanitised to satisfy protocol]",
@@ -190,6 +268,7 @@ export async function attachTimelineStreamRelay(
 
   const flushIntervalMs = options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
   const flushMinChars = options.flushMinChars ?? DEFAULT_FLUSH_MIN_CHARS;
+  const dlpHoldbackEnabled = options.dlp?.enabled === true;
 
   let armed = false;
   let disposed = false;
@@ -293,6 +372,9 @@ export async function attachTimelineStreamRelay(
       emitProgressiveSegment();
     } else {
       flushPendingSegment();
+      if (canStreamContent && markBreak && pendingDelta) {
+        enqueueFlush(true);
+      }
     }
     if (markBreak && accumulated && currentSegment) {
       needsBlockBreak = true;
@@ -323,17 +405,22 @@ export async function attachTimelineStreamRelay(
     }
     if (!canStreamContent || !pendingDelta || disposed || signal.aborted) return;
     let rawDelta = pendingDelta;
-    if (!forceComplete && (options.replaceInlineImages || options.mediaPublisher?.active)) {
-      const holdIdx = findPendingImageTokenStart(pendingDelta);
-      if (holdIdx === 0) {
+    if (!forceComplete) {
+      let cutoff = pendingDelta.length;
+      if (options.replaceInlineImages || options.mediaPublisher?.active) {
+        const holdIdx = findPendingImageTokenStart(pendingDelta);
+        if (holdIdx >= 0) {
+          cutoff = Math.min(cutoff, holdIdx);
+        }
+      }
+      if (dlpHoldbackEnabled && cutoff > 0) {
+        cutoff = Math.min(cutoff, computeDlpSafeCutoff(pendingDelta.slice(0, cutoff)));
+      }
+      if (cutoff <= 0) {
         return;
       }
-      if (holdIdx > 0) {
-        rawDelta = pendingDelta.slice(0, holdIdx);
-        pendingDelta = pendingDelta.slice(holdIdx);
-      } else {
-        pendingDelta = "";
-      }
+      rawDelta = pendingDelta.slice(0, cutoff);
+      pendingDelta = pendingDelta.slice(cutoff);
     } else {
       pendingDelta = "";
     }
