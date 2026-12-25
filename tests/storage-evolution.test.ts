@@ -132,6 +132,43 @@ test("Scheduler SQLite consolidation: legacy schedules.json auto-imports once an
       await s3.load();
       assert.equal(s3.list(botId).length, 0);
       s3.stop();
+
+      // Row-level schedule & webhook persistence mutates targeted rows without full-table replacement
+      db.upsertScheduleRaw({
+        id: "sched_row_a",
+        connectionId: botId,
+        json: JSON.stringify({ id: "sched_row_a" }),
+        updatedAt: now,
+      });
+      db.upsertScheduleRaw({
+        id: "sched_row_b",
+        connectionId: botId,
+        json: JSON.stringify({ id: "sched_row_b" }),
+        updatedAt: now,
+      });
+      assert.equal(db.listSchedulesRaw().length, 2);
+      assert.equal(db.deleteScheduleRaw("sched_row_a"), true);
+      assert.equal(db.listSchedulesRaw().length, 1);
+      assert.equal(db.deleteScheduleRaw("sched_row_b"), true);
+      assert.equal(db.listSchedulesRaw().length, 0);
+
+      db.upsertWebhookRaw({
+        id: "wh_row_a",
+        connectionId: botId,
+        json: JSON.stringify({ id: "wh_row_a" }),
+        updatedAt: now,
+      });
+      db.upsertWebhookRaw({
+        id: "wh_row_b",
+        connectionId: botId,
+        json: JSON.stringify({ id: "wh_row_b" }),
+        updatedAt: now,
+      });
+      assert.equal(db.listWebhooksRaw().length, 2);
+      assert.equal(db.deleteWebhookRaw("wh_row_a"), true);
+      assert.equal(db.listWebhooksRaw().length, 1);
+      assert.equal(db.deleteWebhookRaw("wh_row_b"), true);
+      assert.equal(db.listWebhooksRaw().length, 0);
     } finally {
       db.close();
     }
@@ -139,8 +176,10 @@ test("Scheduler SQLite consolidation: legacy schedules.json auto-imports once an
     // Closed RuntimeDb guards return safely
     assert.deepEqual(db.listSchedulesRaw(), []);
     assert.deepEqual(db.listWebhooksRaw(), []);
-    db.replaceSchedulesRaw([]);
-    db.replaceWebhooksRaw([]);
+    db.upsertScheduleRaw({ id: "sched_closed", connectionId: botId, json: "{}", updatedAt: now });
+    assert.equal(db.deleteScheduleRaw("sched_closed"), false);
+    db.upsertWebhookRaw({ id: "wh_closed", connectionId: botId, json: "{}", updatedAt: now });
+    assert.equal(db.deleteWebhookRaw("wh_closed"), false);
   });
 });
 

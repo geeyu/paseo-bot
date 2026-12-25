@@ -21,8 +21,8 @@ import { create as createOrama, insertMultiple, search as searchOrama, type AnyO
 import matter from "gray-matter";
 import { LRUCache } from "lru-cache";
 import { marked, type Tokens } from "marked";
-import type { BotConfig, BotMemoryConfig } from "../shared/config.ts";
-import { resolveBotConfig } from "../shared/config.ts";
+import type { BotConfig, BotMemoryConfig, BotToolPolicyConfig } from "../shared/config.ts";
+import { emptyBotConfig, resolveBotConfig } from "../shared/config.ts";
 import type { MemoryCategory, MemoryEntry, MemoryHit, SpaceFileName, SpaceFilesSnapshot } from "../shared/contracts.ts";
 import { UserFacingError } from "../shared/errors.ts";
 import { WriteChain } from "./files.ts";
@@ -33,8 +33,8 @@ import {
   openVikingConfigFromMemory,
 } from "./memory-openviking.ts";
 import { openVikingConfigPath, sharedMemoryRoot } from "./paths.ts";
-import { readSpaceCapabilitiesSync } from "./space-config.ts";
-import { resolveEffectiveToolPolicy } from "./tool-policy.ts";
+import { readSpaceCapabilitiesSync, renderToolsMarkdown } from "./space-config.ts";
+import { resolveEffectiveToolCatalog, resolveEffectiveToolPolicy } from "./tool-policy.ts";
 
 /** Safe gray-matter parser: disables JS/eval frontmatter engines and never throws on malformed YAML. */
 export function safeMatter(raw: string): { data: Record<string, unknown>; content: string } {
@@ -118,6 +118,8 @@ export interface SpaceScaffoldSeed {
   description?: string;
   skills?: string[];
   greeting?: string;
+  botConfig?: BotConfig | null;
+  toolPolicy?: BotToolPolicyConfig | null;
 }
 
 function defaultIdentityMd(seed: SpaceScaffoldSeed): string {
@@ -137,22 +139,51 @@ function defaultIdentityMd(seed: SpaceScaffoldSeed): string {
 }
 
 function defaultSoulMd(seed: SpaceScaffoldSeed): string {
-  const body = [
+  const effectiveBot = seed.botConfig
+    ? resolveBotConfig(seed.botConfig)
+    : seed.toolPolicy
+      ? resolveBotConfig({ ...emptyBotConfig(), toolPolicy: seed.toolPolicy })
+      : null;
+  const policy = effectiveBot ? resolveEffectiveToolPolicy(effectiveBot) : null;
+  const isToolPermitted = (name: string): boolean => {
+    if (!policy) return true;
+    if (policy.deniedTools.includes(name)) return false;
+    if (policy.allowedTools.length > 0 && !policy.allowedTools.includes(name)) return false;
+    return true;
+  };
+  const allowMemorySave = (policy ? policy.allowMemory : true) && isToolPermitted("im_memory_save");
+  const allowA2a =
+    (policy ? policy.allowA2a : true) &&
+    isToolPermitted("im_bots_list") &&
+    isToolPermitted("im_bot_ask");
+
+  const lines: string[] = [
     `# ${seed.name} · 灵魂与准则`,
     "",
     "## 沟通风格",
     "- 回复简洁清晰、结论先行，中文自然表达，技术专有名词与路径保留原文。",
     "- 遇到不确定的关键决定或高风险操作，先向用户确认，不擅自猜测。",
-    "",
-    "## 记忆纪律",
-    "- 长期记忆与共享知识统一走 OpenViking：私域条目由 `im_memory_save` 沉淀提炼后的完整陈述句，绝不转存原始聊天流水账。",
-    "- 共享知识层（`viking://~/memories/{preferences,entities,experiences,events}/`）及 `preferences/owner.md` 严格只读，严禁改写。",
-    "",
-    "## 协作准则",
-    "- 当问题超出自身职责范围时，先通过 `im_bots_list` 查看同伴机器人名录，再通过 `im_bot_ask` 委派专业同伴协助。",
-    "",
-  ].join("\n");
-  return matter.stringify(body, {
+  ];
+
+  if (allowMemorySave) {
+    lines.push(
+      "",
+      "## 记忆纪律",
+      "- 长期记忆与共享知识统一走 OpenViking：私域条目由 `im_memory_save` 沉淀提炼后的完整陈述句，绝不转存原始聊天流水账。",
+      "- 共享知识层（`viking://~/memories/{preferences,entities,experiences,events}/`）及 `preferences/owner.md` 严格只读，严禁改写。",
+    );
+  }
+
+  if (allowA2a) {
+    lines.push(
+      "",
+      "## 协作准则",
+      "- 当问题超出自身职责范围时，先通过 `im_bots_list` 查看同伴机器人名录，再通过 `im_bot_ask` 委派专业同伴协助。",
+    );
+  }
+
+  lines.push("");
+  return matter.stringify(lines.join("\n"), {
     name: seed.name,
     role: seed.role?.trim() || "个人全能管家",
     description: seed.description?.trim() || "负责处理日常事务、信息整理与协作委派。",
@@ -241,15 +272,21 @@ async function writeIfMissing(filePath: string, content: string): Promise<void> 
 }
 
 /** Ensure Space root, `memory/` subdir, and starter Markdown files exist without overwriting user edits. */
-export async function ensureSpaceScaffold(spaceRoot: string, seed: SpaceScaffoldSeed): Promise<void> {
+export async function ensureSpaceScaffold(
+  spaceRoot: string,
+  seed: SpaceScaffoldSeed,
+  botConfig?: BotConfig | null,
+): Promise<void> {
   const normalized = resolve(spaceRoot);
+  const effectiveSeed: SpaceScaffoldSeed =
+    botConfig && !seed.botConfig ? { ...seed, botConfig } : seed;
   await chainFor(normalized).run(async () => {
     await mkdir(normalized, { recursive: true });
     await mkdir(join(normalized, "memory"), { recursive: true });
-    await writeIfMissing(join(normalized, "IDENTITY.md"), defaultIdentityMd(seed));
-    await writeIfMissing(join(normalized, "SOUL.md"), defaultSoulMd(seed));
-    await writeIfMissing(join(normalized, "MEMORY.md"), defaultMemoryMd(seed));
-    await writeIfMissing(join(normalized, "HEARTBEAT.md"), defaultHeartbeatMd(seed));
+    await writeIfMissing(join(normalized, "IDENTITY.md"), defaultIdentityMd(effectiveSeed));
+    await writeIfMissing(join(normalized, "SOUL.md"), defaultSoulMd(effectiveSeed));
+    await writeIfMissing(join(normalized, "MEMORY.md"), defaultMemoryMd(effectiveSeed));
+    await writeIfMissing(join(normalized, "HEARTBEAT.md"), defaultHeartbeatMd(effectiveSeed));
   });
 }
 
@@ -844,6 +881,51 @@ function truncateSection(text: string, budget: number): string {
   return `${cleaned.slice(0, Math.max(0, budget - 16)).trimEnd()}\n…（已按预算截断）`;
 }
 
+export interface SessionToolAvailabilityInput {
+  channel?: string;
+  hasSpace?: boolean;
+  hasMediaPublisher?: boolean;
+  hasSendCard?: boolean;
+  hasGenerateImages?: boolean;
+  hasOpenImageStudio?: boolean;
+  hasPaseoAdmin?: boolean;
+  hasKnowledgeDeps?: boolean;
+}
+
+export interface SessionToolAvailability {
+  hasSpacePath: boolean;
+  hasMediaPublisher: boolean;
+  hasSendCard: boolean;
+  hasGenerateImages: boolean;
+  hasOpenImageStudio: boolean;
+  hasPaseoAdmin: boolean;
+  hasKnowledgeDeps: boolean;
+}
+
+/**
+ * Single source of truth for runtime tool availability flags shared between
+ * session prompt assembly (`memory.ts`) and tool injection (`manager.ts` / `tools.ts`).
+ */
+export function resolveSessionToolAvailability(
+  rawBotConfig: BotConfig | null | undefined,
+  options?: SessionToolAvailabilityInput,
+): SessionToolAvailability {
+  void resolveBotConfig(rawBotConfig);
+  const isInternalChannel = options?.channel === "internal";
+  const hasSpacePath = Boolean(options?.hasSpace);
+  const hasMediaPublisher = options?.hasMediaPublisher ?? false;
+  return {
+    hasSpacePath,
+    hasMediaPublisher,
+    hasSendCard: options?.hasSendCard ?? !isInternalChannel,
+    hasGenerateImages: options?.hasGenerateImages ?? hasSpacePath,
+    hasOpenImageStudio:
+      options?.hasOpenImageStudio ?? (hasSpacePath && !isInternalChannel && hasMediaPublisher),
+    hasPaseoAdmin: options?.hasPaseoAdmin ?? true,
+    hasKnowledgeDeps: options?.hasKnowledgeDeps ?? true,
+  };
+}
+
 /**
  * Build the progressive L0/L1/L2 system-prompt context block injected when spawning
  * a bot's Paseo session: compact L0 index + SOUL + budgeted curated memory + tool contract.
@@ -858,6 +940,12 @@ export async function buildSessionMemoryContext(
     baseSystemPrompt?: string;
     sharedRoot?: string;
     openVikingApiKey?: string;
+    hasMediaPublisher?: boolean;
+    hasSendCard?: boolean;
+    hasGenerateImages?: boolean;
+    hasOpenImageStudio?: boolean;
+    hasPaseoAdmin?: boolean;
+    hasKnowledgeDeps?: boolean;
   },
 ): Promise<string> {
   const bot = resolveBotConfig(rawBotConfig);
@@ -882,6 +970,23 @@ export async function buildSessionMemoryContext(
     remaining -= block.length;
   }
 
+  const spaceCaps = readSpaceCapabilitiesSync(spaceRoot);
+  const runtimeHints = resolveSessionToolAvailability(bot, {
+    channel: options?.channel,
+    hasSpace: Boolean(spaceRoot),
+    ...(options?.hasMediaPublisher !== undefined ? { hasMediaPublisher: options.hasMediaPublisher } : {}),
+    ...(options?.hasSendCard !== undefined ? { hasSendCard: options.hasSendCard } : {}),
+    ...(options?.hasGenerateImages !== undefined ? { hasGenerateImages: options.hasGenerateImages } : {}),
+    ...(options?.hasOpenImageStudio !== undefined ? { hasOpenImageStudio: options.hasOpenImageStudio } : {}),
+    ...(options?.hasPaseoAdmin !== undefined ? { hasPaseoAdmin: options.hasPaseoAdmin } : {}),
+    ...(options?.hasKnowledgeDeps !== undefined ? { hasKnowledgeDeps: options.hasKnowledgeDeps } : {}),
+  });
+  const catalog = resolveEffectiveToolCatalog({
+    bot,
+    spaceCaps,
+    ...runtimeHints,
+  });
+
   if (spaceRoot && existsSync(spaceRoot)) {
     const [identityMd, soulMd, toolsMd, memoryMd] = await Promise.all([
       readTextOptional(join(spaceRoot, "IDENTITY.md")),
@@ -904,9 +1009,13 @@ export async function buildSessionMemoryContext(
     }
 
     if (toolsMd.trim() && remaining > 200) {
+      const effectiveToolsMd =
+        spaceCaps && toolsMd.includes("本文件由 Bot Console 根据同目录 `capabilities.json`")
+          ? renderToolsMarkdown(options?.botName || basename(spaceRoot), spaceCaps, bot, runtimeHints)
+          : toolsMd;
       const budget = Math.min(remaining, Math.floor(maxChars * 0.26));
-      const truncated = toolsMd.trim().length > budget;
-      const body = truncateSection(toolsMd, budget);
+      const truncated = effectiveToolsMd.trim().length > budget;
+      const body = truncateSection(effectiveToolsMd, budget);
       const hint = truncated
         ? "\n（完整能力与工具配置见本 Space 目录下的 `TOOLS.md` 与 `capabilities.json`，如需详情请直接读取。）"
         : "";
@@ -973,21 +1082,11 @@ export async function buildSessionMemoryContext(
     }
   }
 
-  const basePolicy = resolveEffectiveToolPolicy(bot);
-  const spaceCaps = readSpaceCapabilitiesSync(spaceRoot);
-  // Intersect Space capabilities with security profile so Space-writable capabilities.json can never escalate privileges.
-  const effectiveMemory = spaceCaps
-    ? basePolicy.allowMemory && bot.memory.enabled && spaceCaps.builtin.memory
-    : basePolicy.allowMemory;
-  const effectiveScheduler = spaceCaps
-    ? basePolicy.allowScheduler && spaceCaps.builtin.scheduler
-    : basePolicy.allowScheduler;
-  const effectiveA2a = spaceCaps
-    ? basePolicy.allowA2a && spaceCaps.builtin.a2a
-    : basePolicy.allowA2a;
-
-  const sharedAvailable = bot.memory.inheritShared && (bot.memory.backend === "openviking" || existsSync(options?.sharedRoot ?? sharedMemoryRoot()));
-  const backendLabel = bot.memory.backend === "openviking" ? "OpenViking（私有+共享统一向量库）" : "本地 Markdown + Orama（降级模式）";
+  const sharedAvailable =
+    bot.memory.inheritShared &&
+    (bot.memory.backend === "openviking" || existsSync(options?.sharedRoot ?? sharedMemoryRoot()));
+  const backendLabel =
+    bot.memory.backend === "openviking" ? "OpenViking（私有+共享统一向量库）" : "本地 Markdown + Orama（降级模式）";
   const sharedHint =
     bot.memory.backend === "openviking"
       ? "（含 OpenViking 原生共享知识层 `preferences/`、`entities/`、`experiences/`、`events/`，涵盖个人偏好、项目实体、排障教训与里程碑）"
@@ -996,38 +1095,98 @@ export async function buildSessionMemoryContext(
     bot.memory.backend === "openviking"
       ? "严禁改写 OpenViking 共享知识层与 `preferences/owner.md`"
       : "严禁修改 `~/.agents/memory/OWNER.md`";
+
   const toolLines: string[] = ["## 当前已开通的内置 IM 工具"];
-  if (effectiveMemory) {
+  const active = catalog.tools;
+
+  if (active.has("im_memory_search")) {
     toolLines.push(
       `- \`im_memory_search\`（${backendLabel}）: 按需检索 L2 详细记忆与历史日志${sharedAvailable ? sharedHint : ""}。`,
-      `- \`im_memory_save\` / \`im_memory_forget\`: 仅向本机器人私域保存提炼后的完整陈述句（用户偏好、决策、项目事实、教训），绝不转存原始聊天记录，${readonlyGuard}。`,
     );
   }
-  if (effectiveScheduler) {
+  const writeMemoryTools = (["im_memory_save", "im_memory_forget"] as const).filter((name) => active.has(name));
+  if (writeMemoryTools.length > 0) {
+    toolLines.push(
+      `- ${writeMemoryTools.map((t) => `\`${t}\``).join(" / ")}: 仅向本机器人私域保存或清理提炼后的完整陈述句（用户偏好、决策、项目事实、教训），绝不转存原始聊天记录，${readonlyGuard}。`,
+    );
+  }
+
+  const schedulerGroup = catalog.groups.find((g) => g.id === "scheduler");
+  if (schedulerGroup) {
     const scopeHint =
-      basePolicy.profile === "ops_triage_readonly"
+      catalog.policy.profile === "ops_triage_readonly"
         ? "（当前为群聊只读排查模式：自动锁定投递到当前群聊/会话，禁止跨群推送）"
         : "（`chatId` 缺省自动投递到当前群聊或私聊会话）";
     toolLines.push(
-      `- \`im_schedule_create\` / \`im_schedule_list\` / \`im_schedule_update\` / \`im_schedule_toggle\` / \`im_schedule_delete\` / \`im_schedule_run\`: 创建、查看、修改、暂停/恢复、删除或立即执行定时提醒与周期任务，并主动把结果推送到本群/当前 IM 会话${scopeHint}。`,
+      `- ${schedulerGroup.tools.map((t) => `\`${t}\``).join(" / ")}: 管理定时提醒与周期任务，并主动把结果推送到本群/当前 IM 会话${scopeHint}。`,
     );
   }
-  if (effectiveA2a) {
+
+  const a2aGroup = catalog.groups.find((g) => g.id === "a2a");
+  if (a2aGroup) {
     toolLines.push(
-      "- `im_bots_list` / `im_bot_ask`: 发现同伴机器人（A2A AgentCard）并将专业问题委派给对应 Space 机器人协作完成。",
+      `- ${a2aGroup.tools.map((t) => `\`${t}\``).join(" / ")}: 发现同伴机器人（A2A AgentCard）并将专业问题委派给对应 Space 机器人协作完成。`,
     );
   }
-  if (basePolicy.allowImageGen) {
+
+  if (active.has("im_report_publish")) {
     toolLines.push(
-      "- `im_image_generate`: 拉起隔离的 Gemini 供应商子 Agent（默认 `antigravity/gemini-helium`）生成 1–4 张图片，自动规范落盘至当前 Space 的 `generated-images/YYYY-MM-DD/<slug>-<id>/`，并通过插件内置媒体服务生成配图详情页（`galleryUrl`，支持逐张看大图与按钮下载原图/`.zip`）。交付群聊时请用 `im_card_send`（`style: \"action_card\"`）发极简封面卡：`actionUrl` 填 `galleryUrl`（绝不直接把 `.zip` 链接放卡片跳转弹下载框），`summary` 限 1–2 句短小精悍，不要贴一大坨链接或归档路径！若当前消息包含 `[图片附件]` 或 `[关联参考图]` 路径，务必传入 `referenceImages`。",
-      "- `im_image_studio_open`: 发送交互式「🎨 生图工作台」卡片（支持在聊天侧边栏或浏览器直接打开，Ctrl+V 粘贴或拖拽上传 1–4 张参考图 + 选画幅/张数并一键生成回发群聊）。**铁律（严禁盲猜！）**：当用户提到图片（如「参考这张图 / 参考这个风格 / 看我发的图 / 按刚才那张图」）但当前消息里**没有 `[图片附件]` 或 `[关联参考图]`** 时，**必须明确直接回复「没有收到你发的图片」，严禁臆测图片内容、严禁套用历史卡片风格、严禁盲目调用 `im_image_generate`**；随后可调用 `im_image_studio_open` 弹出侧边栏工作台收集参考图（并提示用户也可右键引用图片 + `@我`）。",
+      "- `im_report_publish`: 将自包含脱敏单文件 HTML 报告归档至当前 Space `reports/` 并签发插件内置只读分享链接。",
     );
   }
-  toolLines.push(
-    "- `im_archive_publish`: 将当前 Space 内的图片/报告/文件打包为 `.zip` 并签发插件内置媒体直链下载（7 天有效，带下载文件名，不走第三方 OSS/COS）。",
-    "- `im_card_send`: 主动向当前群聊/私聊发送原生富媒体卡片（知音楼默认发原生 `action_card`：顶部封面图 `coverImage` + 摘要 `summary` + 底部侧边栏/浏览器跳转按钮 `actionUrl`/`actionLabel`，也支持 `style: \"link\"` 精简链接卡）。发送数据大盘/HTML 报告、生图成果或带跳转链接的汇总通知时优先使用本工具。普通群聊调用完 `im_card_send` 后只需 1 句自然短话收尾（不要再贴长链接/大段文字，也不要输出 `CARD_SENT`）；仅静默定时任务（`agent_prompt`）在发卡后可回复 `CARD_SENT` 避免重复发送。",
-    "- 若需要向用户展示本机截图/图表：优先使用 `im_image_publish` 生成公网图片链接，或直接写标准 Markdown `![说明](/绝对路径.png)`（插件会自动托管为公网链接并以原生图片消息发送，严禁在正文里手拼未托管的本地路径或 `<img src>` 标签）。",
-  );
+
+  if (active.has("im_image_generate")) {
+    const cardDeliverTip = active.has("im_card_send")
+      ? "交付群聊时请用 `im_card_send`（`style: \"action_card\"`）发极简封面卡：`actionUrl` 填 `galleryUrl`（绝不直接把 `.zip` 链接放卡片跳转弹下载框），`summary` 限 1–2 句短小精悍，不要贴一大坨链接或归档路径！"
+      : "交付时只给出简短摘要与 `galleryUrl`，不要贴一大坨链接或归档路径！";
+    toolLines.push(
+      `- \`im_image_generate\`: 拉起隔离的 Gemini 供应商子 Agent（默认 \`antigravity/gemini-helium\`）生成 1–4 张图片，自动规范落盘至当前 Space 的 \`generated-images/YYYY-MM-DD/<slug>-<id>/\`，并通过插件内置媒体服务生成配图详情页（\`galleryUrl\`，支持逐张看大图与按钮下载原图/\`.zip\`）。${cardDeliverTip}若当前消息包含 \`[图片附件]\` 或 \`[关联参考图]\` 路径，务必传入 \`referenceImages\`。`,
+    );
+  }
+
+  if (active.has("im_image_studio_open")) {
+    const blindGuard = active.has("im_image_generate") ? "、严禁盲目调用 `im_image_generate`" : "";
+    toolLines.push(
+      `- \`im_image_studio_open\`: 发送交互式「🎨 生图工作台」卡片（支持在聊天侧边栏或浏览器直接打开，Ctrl+V 粘贴或拖拽上传 1–4 张参考图 + 选画幅/张数并一键生成回发群聊）。**铁律（严禁盲猜！）**：当用户提到图片（如「参考这张图 / 参考这个风格 / 看我发的图 / 按刚才那张图」）但当前消息里**没有 \`[图片附件]\` 或 \`[关联参考图]\`** 时，**必须明确直接回复「没有收到你发的图片」，严禁臆测图片内容、严禁套用历史卡片风格${blindGuard}**；随后可调用 \`im_image_studio_open\` 弹出侧边栏工作台收集参考图（并提示用户也可右键引用图片 + \`@我\`）。`,
+    );
+  }
+
+  if (active.has("im_archive_publish")) {
+    toolLines.push(
+      "- `im_archive_publish`: 将当前 Space 内的图片/报告/文件打包为 `.zip` 并签发插件内置媒体直链下载（7 天有效，带下载文件名，不走第三方 OSS/COS）。",
+    );
+  }
+
+  if (active.has("im_card_send")) {
+    toolLines.push(
+      "- `im_card_send`: 主动向当前群聊/私聊发送原生富媒体卡片（知音楼默认发原生 `action_card`：顶部封面图 `coverImage` + 摘要 `summary` + 底部侧边栏/浏览器跳转按钮 `actionUrl`/`actionLabel`，也支持 `style: \"link\"` 精简链接卡）。发送数据大盘/HTML 报告、生图成果或带跳转链接的汇总通知时优先使用本工具。普通群聊调用完 `im_card_send` 后只需 1 句自然短话收尾（不要再贴长链接/大段文字，也不要输出 `CARD_SENT`）；仅静默定时任务（`agent_prompt`）在发卡后可回复 `CARD_SENT` 避免重复发送。",
+    );
+  }
+
+  if (active.has("im_image_publish")) {
+    toolLines.push(
+      "- 若需要向用户展示本机截图/图表：优先使用 `im_image_publish` 生成公网图片链接，或直接写标准 Markdown `![说明](/绝对路径.png)`（插件会自动托管为公网链接并以原生图片消息发送，严禁在正文里手拼未托管的本地路径或 `<img src>` 标签）。",
+    );
+  }
+
+  const knowledgeGroup = catalog.groups.find((g) => g.id === "knowledge");
+  if (knowledgeGroup) {
+    toolLines.push(
+      `- ${knowledgeGroup.tools.map((t) => `\`${t}\``).join(" / ")}: 检索并阅读已挂载的静态只读业务知识库（${catalog.knowledgeNamespaces.map((ns) => `\`${ns}\``).join("、")}）。`,
+    );
+  }
+
+  const adminGroup = catalog.groups.find((g) => g.id === "paseoAdmin");
+  if (adminGroup) {
+    toolLines.push(
+      `- ${adminGroup.tools.map((t) => `\`${t}\``).join(" / ")}: 管理 Paseo 宿主机项目、工作区、插件与研发智能体。`,
+    );
+  }
+
+  if (active.size === 0) {
+    toolLines.push("- 当前未启用额外内置 IM 工具，仅执行常规对话与当前空间文件协作。");
+  }
+
   parts.push(toolLines.join("\n"));
 
   parts.push(

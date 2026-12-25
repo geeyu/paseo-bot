@@ -3,7 +3,10 @@
  * Supports UTF-8 entry names (general purpose flag bit 11), DEFLATE compression with automatic
  * STORE fallback for already-compressed formats (PNG/JPG/WebP), and standard IEEE CRC-32.
  */
-import { deflateRawSync } from "node:zlib";
+import { promisify } from "node:util";
+import { deflateRaw, deflateRawSync } from "node:zlib";
+
+const deflateRawAsync = promisify(deflateRaw);
 
 export interface ZipEntryInput {
   /** Entry path/filename inside the archive (sanitized to prevent zip-slip). */
@@ -61,16 +64,22 @@ export function sanitizeZipEntryName(rawName: string, fallback: string): string 
   return trimmed || fallback;
 }
 
-/** Build a standards-compliant `.zip` archive buffer from in-memory entries. */
-export function buildZipBuffer(entries: readonly ZipEntryInput[]): Buffer {
+interface PreparedZipEntry {
+  safeName: string;
+  nameBytes: Buffer;
+  raw: Buffer;
+  checksum: number;
+  dosTime: number;
+  dosDate: number;
+  shouldDeflate: boolean;
+}
+
+function prepareZipEntries(entries: readonly ZipEntryInput[]): PreparedZipEntry[] {
   if (entries.length > 0xffff) {
     throw new Error("ZIP 归档文件数量超出 ZIP32 上限（65535）。");
   }
-  const localChunks: Buffer[] = [];
-  const centralChunks: Buffer[] = [];
   const seenNames = new Set<string>();
-  let offset = 0;
-
+  const prepared: PreparedZipEntry[] = [];
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i]!;
     let safeName = sanitizeZipEntryName(entry.name, `file-${i + 1}`);
@@ -83,21 +92,33 @@ export function buildZipBuffer(entries: readonly ZipEntryInput[]): Buffer {
       safeName = `${stem}-${seq}${ext}`;
     }
     seenNames.add(safeName);
-
-    const nameBytes = Buffer.from(safeName, "utf8");
     const raw = entry.data;
-    const checksum = crc32(raw);
     const { dosTime, dosDate } = toDosDateTime(entry.mtime ?? new Date());
+    prepared.push({
+      safeName,
+      nameBytes: Buffer.from(safeName, "utf8"),
+      raw,
+      checksum: crc32(raw),
+      dosTime,
+      dosDate,
+      shouldDeflate: raw.length > 64 && !ALREADY_COMPRESSED_EXT_RE.test(safeName),
+    });
+  }
+  return prepared;
+}
 
-    let method = 0; // STORE
-    let payload: Buffer = raw;
-    if (raw.length > 64 && !ALREADY_COMPRESSED_EXT_RE.test(safeName)) {
-      const deflated = deflateRawSync(raw, { level: 6 });
-      if (deflated.length < raw.length) {
-        method = 8; // DEFLATE
-        payload = deflated;
-      }
-    }
+interface CompressedZipEntry extends PreparedZipEntry {
+  method: number;
+  payload: Buffer;
+}
+
+function assembleZipArchive(entries: readonly CompressedZipEntry[]): Buffer {
+  const localChunks: Buffer[] = [];
+  const centralChunks: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const { nameBytes, raw, checksum, dosTime, dosDate, method, payload } = entry;
 
     // Local file header (30 bytes + name)
     const localHeader = Buffer.alloc(30);
@@ -157,3 +178,44 @@ export function buildZipBuffer(entries: readonly ZipEntryInput[]): Buffer {
 
   return Buffer.concat([...localChunks, ...centralChunks, eocd]);
 }
+
+/** Build a standards-compliant `.zip` archive buffer synchronously (preserved for sync callers/tests). */
+export function buildZipBuffer(entries: readonly ZipEntryInput[]): Buffer {
+  const prepared = prepareZipEntries(entries);
+  const compressed: CompressedZipEntry[] = prepared.map((entry) => {
+    let method = 0; // STORE
+    let payload: Buffer = entry.raw;
+    if (entry.shouldDeflate) {
+      const deflated = deflateRawSync(entry.raw, { level: 6 });
+      if (deflated.length < entry.raw.length) {
+        method = 8; // DEFLATE
+        payload = deflated;
+      }
+    }
+    return { ...entry, method, payload };
+  });
+  return assembleZipArchive(compressed);
+}
+
+/** Build a standards-compliant `.zip` archive buffer asynchronously without blocking the event loop. */
+export async function createZipBufferAsync(entries: readonly ZipEntryInput[]): Promise<Buffer> {
+  const prepared = prepareZipEntries(entries);
+  const compressed: CompressedZipEntry[] = [];
+  for (const entry of prepared) {
+    let method = 0; // STORE
+    let payload: Buffer = entry.raw;
+    if (entry.shouldDeflate) {
+      const deflated = await deflateRawAsync(entry.raw, { level: 6 });
+      if (deflated.length < entry.raw.length) {
+        method = 8; // DEFLATE
+        payload = deflated;
+      }
+    }
+    compressed.push({ ...entry, method, payload });
+  }
+  return assembleZipArchive(compressed);
+}
+
+/** Compatibility aliases for callers importing createZipBuffer / buildZipBufferAsync. */
+export const createZipBuffer = buildZipBuffer;
+export const buildZipBufferAsync = createZipBufferAsync;

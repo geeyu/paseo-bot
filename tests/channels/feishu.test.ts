@@ -20,6 +20,7 @@ import {
 } from "../../server/channels/feishu/index.ts";
 import type { AdapterContext } from "../../server/channels/types.ts";
 import type { GroupMembershipEvent, NormalizedMessage } from "../../shared/model.ts";
+import { CHANNEL_SPECS } from "../../shared/channels.ts";
 import { emptyPolicy } from "../../shared/config.ts";
 import { imSettings } from "../../shared/settings.ts";
 
@@ -166,6 +167,7 @@ async function createHarness(
   const inbound: NormalizedMessage[] = [];
   const groups: GroupMembershipEvent[] = [];
   const errors: Error[] = [];
+  const logs: string[] = [];
   const ac = new AbortController();
   let capturedOpts: { appId: string; appSecret: string; domain: "feishu" | "lark" } | undefined;
 
@@ -193,7 +195,7 @@ async function createHarness(
     onMessage: (m) => inbound.push(m),
     onGroups: (g) => groups.push(...g),
     onError: (e) => errors.push(e),
-    log: () => {},
+    log: (level, message) => logs.push(`${level}:${message}`),
   };
 
   const adapter = createAdapter(ctx, {
@@ -209,6 +211,7 @@ async function createHarness(
     inbound,
     groups,
     errors,
+    logs,
     ac,
     adapter,
     getCapturedOpts: () => capturedOpts,
@@ -410,5 +413,39 @@ test("feishu adapter: testConnection 分别覆盖在线快捷路径与离线探�
     assert.equal(probe.disconnected, true);
   } finally {
     await h.cleanup();
+  }
+});
+
+test("feishu adapter: threads=false 时 streamStart 不传无效 replyInThread、权限提示完整且状态读写错误记 warn", async () => {
+  const hint = CHANNEL_SPECS.feishu.hint;
+  assert.ok(hint.includes("cardkit:card:write"));
+  assert.ok(hint.includes("im:message:send_as_bot"));
+  assert.ok(hint.includes("im:message.reactions:write_only"));
+  assert.ok(hint.includes("im:chat:readonly"));
+
+  const dir = await mkdtemp(join(tmpdir(), "paseo-feishu-warn-"));
+  try {
+    // 写入损坏的 feishu-state.json 触发 loadState warn 日志
+    await writeFile(join(dir, "feishu-state.json"), "{ invalid json", "utf8");
+    const h = await createHarness({ dataDir: dir });
+    await h.adapter.start();
+    assert.ok(
+      h.logs.some((line) => line.startsWith("warn:") && line.includes("读取状态文件失败")),
+      "损坏的 feishu-state.json 应记录 warn 日志",
+    );
+
+    assert.equal(h.adapter.capabilities.threads, false);
+    const { streamId } = await h.adapter.streamStart("oc_chat_demo", "omt_ignored");
+    assert.equal(h.fake.sent.length, 1);
+    assert.equal(h.fake.sent[0]?.opts?.replyInThread, undefined);
+    await h.adapter.streamFinish(streamId, "完成");
+
+    // 无 replyToId 时 sendText 也不应透传无效 replyInThread
+    await h.adapter.sendText({ chatId: "oc_chat_demo", threadId: "omt_ignored", text: "无引用消息" });
+    assert.equal(h.fake.sent[1]?.opts?.replyInThread, undefined);
+
+    await h.adapter.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

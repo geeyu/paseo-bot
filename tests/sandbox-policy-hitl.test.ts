@@ -11,19 +11,25 @@ import {
   parseStudioArgument,
 } from "../server/bridge.ts";
 import type { ChannelAdapter } from "../server/channels/types.ts";
-import { buildCanonicalImageOutputDir, normalizeGeminiImageProvider, parseReturnedImagePaths } from "../server/image-subagent.ts";
+import {
+  buildCanonicalImageOutputDir,
+  normalizeGeminiImageProvider,
+  normalizeSubagentModeId,
+  parseReturnedImagePaths,
+} from "../server/image-subagent.ts";
 import { AgentQueue } from "../server/queue.ts";
 import { Router } from "../server/routing.ts";
 import { StateStore } from "../server/state-store.ts";
 import {
   classifyPermissionRisk,
+  resolveEffectiveToolCatalog,
   resolveEffectiveToolPolicy,
-  validateReadOnlySql,
   validateReportHtml,
 } from "../server/tool-policy.ts";
 import { buildBotAgentTools } from "../server/tools.ts";
 import type { Connection } from "../shared/config.ts";
-import { botConfigSchema, connectionSchema, emptyBotConfig, emptyPolicy } from "../shared/config.ts";
+import { botConfigSchema, connectionSchema, emptyBotConfig, emptyPolicy, spaceCapabilitiesSchema } from "../shared/config.ts";
+import { UserFacingError } from "../shared/errors.ts";
 
 describe("Legacy config compatibility", () => {
   it("strips retired sandbox and legacy toolPolicy fields cleanly when loading older connections.json documents", () => {
@@ -42,16 +48,82 @@ describe("Legacy config compatibility", () => {
 });
 
 describe("Deterministic Tool Policy & Narrow Scoping", () => {
-  it("enforces read-only SQL lexical gate", () => {
-    assert.equal(validateReadOnlySql("SELECT id, status FROM user_membership_order WHERE status = 2 LIMIT 10").ok, true);
-    assert.equal(validateReadOnlySql("SELECT 'DELETE' AS tag FROM t LIMIT 1").ok, true);
-    assert.equal(validateReadOnlySql("WITH cte AS (SELECT 1) SELECT * FROM cte").ok, true);
-    assert.equal(validateReadOnlySql("SHOW TABLES").ok, true);
+  it("resolves single-source-of-truth effective tool catalog across policy, spaceCaps, runtime deps, and allow/deny filters", () => {
+    const opsCfg = emptyBotConfig();
+    opsCfg.toolPolicy.profile = "ops_triage_readonly";
+    opsCfg.memory.backend = "openviking";
+    opsCfg.knowledge.enabled = true;
+    opsCfg.knowledge.namespaces = ["viking://resources/team-a"];
+    opsCfg.toolPolicy.deniedTools = ["im_schedule_delete"];
 
-    assert.equal(validateReadOnlySql("DELETE FROM users WHERE id = 1").ok, false);
-    assert.equal(validateReadOnlySql("UPDATE users SET vip = 1").ok, false);
-    assert.equal(validateReadOnlySql("SELECT 1; DROP TABLE users").ok, false);
-    assert.equal(validateReadOnlySql("SELECT * INTO OUTFILE '/tmp/x' FROM users").ok, false);
+    const spaceCaps = spaceCapabilitiesSchema.parse({
+      version: 1,
+      builtin: { memory: true, scheduler: true, a2a: true, knowledge: true },
+      knowledgeNamespaces: ["viking://resources/team-a/sop", "viking://resources/secret-other"],
+      toolGuides: [],
+      extraPrompt: "",
+    });
+
+    const catalog = resolveEffectiveToolCatalog({
+      bot: opsCfg,
+      spaceCaps,
+      hasSpacePath: true,
+      hasMediaPublisher: true,
+      hasSendCard: true,
+      hasGenerateImages: true,
+      hasOpenImageStudio: true,
+      hasPaseoAdmin: true,
+      hasKnowledgeDeps: true,
+    });
+
+    assert.equal(catalog.tools.has("im_memory_search"), true);
+    assert.equal(catalog.tools.has("im_schedule_create"), true);
+    assert.equal(catalog.tools.has("im_schedule_delete"), false, "deniedTools 必须精确过滤单个工具");
+    assert.equal(catalog.tools.has("im_bot_ask"), false, "spaceCaps 不得突破 ops_triage_readonly 放开 A2A");
+    assert.equal(catalog.tools.has("im_paseo_overview"), false, "ops_triage_readonly 不得启用 paseoAdmin 工具");
+    assert.equal(catalog.tools.has("im_report_publish"), true);
+    assert.equal(catalog.tools.has("im_image_publish"), true);
+    assert.equal(catalog.tools.has("im_archive_publish"), true);
+    assert.equal(catalog.tools.has("im_image_generate"), true);
+    assert.equal(catalog.tools.has("im_image_studio_open"), true);
+    assert.equal(catalog.tools.has("im_card_send"), true);
+    assert.equal(catalog.tools.has("im_knowledge_search"), true);
+    assert.equal(catalog.tools.has("im_knowledge_read"), true);
+    assert.deepEqual(catalog.knowledgeNamespaces, ["viking://resources/team-a/sop"]);
+
+    // Narrow runtime deps + allowedTools allowlist
+    const personalCfg = emptyBotConfig();
+    personalCfg.toolPolicy.profile = "personal_admin";
+    personalCfg.toolPolicy.allowedTools = ["im_paseo_overview", "im_card_send"];
+    const narrowed = resolveEffectiveToolCatalog({
+      bot: personalCfg,
+      hasSpacePath: false,
+      hasMediaPublisher: false,
+      hasSendCard: true,
+      hasGenerateImages: false,
+      hasOpenImageStudio: false,
+      hasPaseoAdmin: true,
+      hasKnowledgeDeps: false,
+    });
+    assert.deepEqual([...narrowed.tools].sort(), ["im_card_send", "im_paseo_overview"]);
+    assert.equal(narrowed.groups.length, 2);
+  });
+
+  it("enforces strict allowlist for image subagent modeId (rejecting full / full-access / bypassPermissions)", () => {
+    assert.equal(normalizeSubagentModeId(undefined), undefined);
+    assert.equal(normalizeSubagentModeId("   "), undefined);
+    assert.equal(normalizeSubagentModeId("default"), "default");
+    assert.equal(normalizeSubagentModeId("workspace-write"), "workspace-write");
+    assert.equal(normalizeSubagentModeId("read-only"), "read-only");
+    assert.equal(normalizeSubagentModeId("plan"), "plan");
+
+    for (const forbidden of ["full", "FULL", "full-access", "full_access", "bypassPermissions", "yolo", "unrestricted"]) {
+      assert.throws(
+        () => normalizeSubagentModeId(forbidden),
+        (err: unknown) => err instanceof UserFacingError,
+        `modeId=${forbidden} 必须被白名单拦截`,
+      );
+    }
   });
 
   it("validates report HTML hygiene", () => {

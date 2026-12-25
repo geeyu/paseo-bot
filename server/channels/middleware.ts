@@ -98,22 +98,39 @@ export function timeoutSignal(timeoutMs: number, parent?: AbortSignal): AbortSig
   return parent ? AbortSignal.any([parent, timerSignal]) : timerSignal;
 }
 
-/** Standard exponential-backoff + jitter retry wrapper backed by `p-retry`. */
+/** Standard exponential-backoff + full-jitter retry wrapper backed by `p-retry`. */
 export function withRetry<T>(
   operation: (attempt: number) => Promise<T>,
   options?: {
     retries?: number;
     minTimeoutMs?: number;
     maxTimeoutMs?: number;
+    randomize?: boolean;
     signal?: AbortSignal;
+    shouldRetry?: (error: unknown) => boolean;
     onFailedAttempt?: (info: { attemptNumber: number; retriesLeft: number; message: string }) => void;
   },
 ): Promise<T> {
-  return pRetry(operation, {
+  const shouldRetry = options?.shouldRetry;
+  const wrappedOperation = shouldRetry
+    ? async (attempt: number): Promise<T> => {
+        try {
+          return await operation(attempt);
+        } catch (error) {
+          if (error instanceof AbortError) throw error;
+          if (!shouldRetry(error)) {
+            throw error instanceof Error ? new AbortError(error) : new AbortError(String(error));
+          }
+          throw error;
+        }
+      }
+    : operation;
+
+  return pRetry(wrappedOperation, {
     retries: options?.retries ?? 3,
     minTimeout: options?.minTimeoutMs ?? 500,
     maxTimeout: options?.maxTimeoutMs ?? 8_000,
-    randomize: true,
+    randomize: options?.randomize ?? true,
     signal: options?.signal,
     onFailedAttempt: options?.onFailedAttempt
       ? (ctx) => {

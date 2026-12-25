@@ -6,14 +6,16 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { CallbackServer } from "../server/callback-server.ts";
 import { materializeExtractedImages, prepareOutboundImages } from "../server/channels/card-renderer.ts";
+import { withRetry } from "../server/channels/middleware.ts";
 import { computeYachStreamTail } from "../server/channels/yach/cards.ts";
+import { readDaemonLock } from "../server/daemon.ts";
 import { redactOutboundText } from "../server/dlp.ts";
+import { findPendingImageTokenStart } from "../server/media/markdown-images.ts";
 import { buildSessionMemoryContext, safeMatter } from "../server/memory.ts";
 import { RuntimeDb } from "../server/runtime-db.ts";
 import { parseNaturalTrigger, Scheduler } from "../server/scheduler.ts";
 import { SecretStore } from "../server/secret-store.ts";
 import { saveSpaceCapabilities } from "../server/space-config.ts";
-import { validateReadOnlySql } from "../server/tool-policy.ts";
 import { buildBotAgentTools } from "../server/tools.ts";
 import { buildZipBuffer, sanitizeZipEntryName } from "../server/zip.ts";
 import { connectionSchema, emptyBotConfig, emptyPolicy, type Connection } from "../shared/config.ts";
@@ -33,18 +35,63 @@ test("安全回归：gray-matter JS frontmatter 引擎已禁用，不执行恶�
   }
 });
 
-test("安全回归：只读 SQL 门禁拦截字符串内注释走私与 MySQL /*! 可执行注释", () => {
-  // String-literal comment smuggling bypass attempt
-  const smuggled = validateReadOnlySql("SELECT '/*' ; DELETE FROM users -- '*/' FROM dual");
-  assert.equal(smuggled.ok, false, "字符串内的 /* 不得吞掉后面的 DELETE");
+test("审查回归：readDaemonLock 归一化 endpoint，withRetry 支持 shouldRetry 立即中止，findPendingImageTokenStart 忽略代码块围栏", async () => {
+  // 1. readDaemonLock 归一化 ownerEndpoint / listen 并在缺字段时报错
+  const dir = await mkdtemp(join(tmpdir(), "paseo-bot-daemon-lock-"));
+  try {
+    await writeFile(
+      join(dir, "paseo.pid"),
+      JSON.stringify({ pid: 4242, ownerEndpoint: "/tmp/paseo-demo.sock", serverId: "srv-demo-1" }),
+      "utf8",
+    );
+    const lock1 = await readDaemonLock(dir);
+    assert.equal(lock1.pid, 4242);
+    assert.equal(lock1.endpoint, "unix:///tmp/paseo-demo.sock");
+    assert.equal(lock1.serverId, "srv-demo-1");
 
-  // MySQL executable comment bypass attempt
-  const execComment = validateReadOnlySql("SELECT /*!50000 1; DROP TABLE users */ FROM dual");
-  assert.equal(execComment.ok, false, "MySQL /*! 可执行注释必须拒绝");
+    await writeFile(
+      join(dir, "paseo.pid"),
+      JSON.stringify({ pid: 4343, listen: "127.0.0.1:49999" }),
+      "utf8",
+    );
+    const lock2 = await readDaemonLock(dir);
+    assert.equal(lock2.pid, 4343);
+    assert.equal(lock2.endpoint, "127.0.0.1:49999");
+    assert.equal(lock2.serverId, null);
 
-  // Legitimate read-only query with comment markers inside string literal stays allowed
-  const safeQuery = validateReadOnlySql("SELECT id, note FROM logs WHERE note = '/* benign */' LIMIT 5");
-  assert.equal(safeQuery.ok, true);
+    await writeFile(join(dir, "paseo.pid"), JSON.stringify({ pid: 4343 }), "utf8");
+    await assert.rejects(() => readDaemonLock(dir), /监听信息/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // 2. withRetry shouldRetry=false 立即中止，不再重试
+  let fatalAttempts = 0;
+  await assert.rejects(
+    () =>
+      withRetry(
+        async () => {
+          fatalAttempts += 1;
+          throw new Error("HTTP 400 bad request");
+        },
+        {
+          retries: 3,
+          minTimeoutMs: 5,
+          maxTimeoutMs: 10,
+          shouldRetry: (err) => !(err instanceof Error && err.message.includes("400")),
+        },
+      ),
+    /HTTP 400/,
+  );
+  assert.equal(fatalAttempts, 1);
+
+  // 3. findPendingImageTokenStart 处于 ``` / ~~~ 围栏代码块或闭合代码块内时不阻塞流式输出
+  assert.equal(findPendingImageTokenStart("示例：\n```markdown\n![demo](/tmp/a"), -1);
+  assert.equal(findPendingImageTokenStart("示例：\n~~~html\n<img src=\"/tmp/a"), -1);
+  assert.equal(findPendingImageTokenStart("```md\n![demo](/tmp/a\n```\n普通正文"), -1);
+  assert.equal(findPendingImageTokenStart("行内代码 `![demo](/tmp/a` 正常正文"), -1);
+  const outsideText = "```md\n![code](/tmp/c\n```\n正文\n![real](/tmp/a";
+  assert.equal(findPendingImageTokenStart(outsideText), outsideText.lastIndexOf("![real]"));
 });
 
 test("安全回归：Space capabilities.json 只能收窄能力，不能越权提升 toolPolicy", async () => {

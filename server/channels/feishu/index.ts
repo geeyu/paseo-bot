@@ -221,7 +221,7 @@ export class FeishuAdapter implements ChannelAdapter {
     if (current) {
       await current.disconnect().catch(() => {});
     }
-    await this.saveState().catch(() => {});
+    await this.saveState();
   }
 
   async testConnection(): Promise<{ ok: boolean; detail?: string }> {
@@ -246,7 +246,7 @@ export class FeishuAdapter implements ChannelAdapter {
 
   rememberOwnMessage(messageId: string): void {
     if (!messageId || !this.own.add(messageId)) return;
-    void this.saveState().catch(() => {});
+    void this.saveState();
   }
 
   async sendText(outbound: OutboundText): Promise<SendResult> {
@@ -254,15 +254,16 @@ export class FeishuAdapter implements ChannelAdapter {
     const channel = this.requireChannel();
     const { cleanedText, images } = extractMarkdownImages(outbound.text);
     let lastId: string | undefined;
+    const sendOpts: SendOptions = {
+      ...(outbound.replyToId ? { replyTo: outbound.replyToId } : {}),
+      ...(outbound.replyToId && outbound.threadId ? { replyInThread: true } : {}),
+    };
 
     if (outbound.card) {
       const res = await channel.send(
         outbound.chatId,
         { card: buildCardJson(cleanedText || outbound.text, outbound.card) },
-        {
-          replyTo: outbound.replyToId,
-          replyInThread: Boolean(outbound.threadId),
-        },
+        sendOpts,
       );
       lastId = res.messageId;
       this.rememberOwnMessage(res.messageId);
@@ -274,10 +275,7 @@ export class FeishuAdapter implements ChannelAdapter {
           const res = await channel.send(
             outbound.chatId,
             { markdown: chunk },
-            {
-              replyTo: outbound.replyToId,
-              replyInThread: Boolean(outbound.threadId),
-            },
+            sendOpts,
           );
           lastId = res.messageId;
           this.rememberOwnMessage(res.messageId);
@@ -327,8 +325,8 @@ export class FeishuAdapter implements ChannelAdapter {
         ? { image: { source: outbound.path } }
         : { file: { source: outbound.path, fileName } };
     const res = await channel.send(outbound.chatId, input, {
-      replyTo: outbound.replyToId,
-      replyInThread: Boolean(outbound.threadId),
+      ...(outbound.replyToId ? { replyTo: outbound.replyToId } : {}),
+      ...(outbound.replyToId && outbound.threadId ? { replyInThread: true } : {}),
     });
     this.rememberOwnMessage(res.messageId);
     if (outbound.caption?.trim()) {
@@ -349,14 +347,19 @@ export class FeishuAdapter implements ChannelAdapter {
   async streamStart(chatId: string, threadId?: string): Promise<{ streamId: string }> {
     const channel = this.requireChannel();
     const { cardId } = await channel.createCard(buildCardJson(PROGRESS_PLACEHOLDER));
-    const sent = await channel.send(chatId, { cardId }, { replyInThread: Boolean(threadId) });
+    const effectiveThreadId = this.capabilities.threads ? threadId : undefined;
+    const sent = await channel.send(
+      chatId,
+      { cardId },
+      effectiveThreadId ? { replyInThread: true } : undefined,
+    );
     this.rememberOwnMessage(sent.messageId);
     const streamId = `feishu:${cardId}`;
     this.streams.set(streamId, {
       cardId,
       messageId: sent.messageId,
       chatId,
-      threadId,
+      threadId: effectiveThreadId,
       sequence: 1,
       writeChain: new WriteChain(),
       lastPushAt: null,
@@ -482,7 +485,7 @@ export class FeishuAdapter implements ChannelAdapter {
   private async handleInbound(msg: LarkMessage): Promise<void> {
     if (this.stopped || msg.senderIsBot) return;
     if (!this.seen.add(msg.messageId)) return;
-    void this.saveState().catch(() => {});
+    void this.saveState();
 
     const media: NormalizedMedia[] = [];
     if (msg.resources?.length && this.lark) {
@@ -537,21 +540,35 @@ export class FeishuAdapter implements ChannelAdapter {
   }
 
   private async loadState(): Promise<void> {
-    const stored = await readJson(this.statePath, stateSchema.parse).catch(() => undefined);
-    if (stored) {
-      this.seen.hydrateIds(stored.seen);
-      this.own.hydrateIds(stored.own);
+    try {
+      const stored = await readJson(this.statePath, stateSchema.parse);
+      if (stored) {
+        this.seen.hydrateIds(stored.seen);
+        this.own.hydrateIds(stored.own);
+      }
+    } catch (error) {
+      this.ctx.log(
+        "warn",
+        `[feishu] 读取状态文件失败（${this.statePath}）：${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 
   private async saveState(): Promise<void> {
-    await this.writeChain.run(() =>
-      atomicWrite(this.statePath, {
-        version: 1,
-        seen: this.seen.snapshotIds(),
-        own: this.own.snapshotIds(),
-      }),
-    );
+    try {
+      await this.writeChain.run(() =>
+        atomicWrite(this.statePath, {
+          version: 1,
+          seen: this.seen.snapshotIds(),
+          own: this.own.snapshotIds(),
+        }),
+      );
+    } catch (error) {
+      this.ctx.log(
+        "warn",
+        `[feishu] 保存状态文件失败（${this.statePath}）：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 }
 

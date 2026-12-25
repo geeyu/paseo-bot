@@ -2,9 +2,12 @@
  * 知音楼（Yach）渠道适配器 — TalMsgClient Channel SDK 长连接 + OAPI 流式卡片/消息发送。
  * Protocol facts ported from @xes/yach 2.0.0 (monitor.channel.ts, monitor.ts, bot.ts, oapi.ts, streaming-card.ts).
  */
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { basename, extname, join } from "node:path";
+import { createRequire } from "node:module";
+import { basename, dirname, extname, join } from "node:path";
+import vm from "node:vm";
+import { LRUCache } from "lru-cache";
 import { z } from "zod";
 import type { Connection } from "../../../shared/config.ts";
 import { CHANNEL_SPECS } from "../../../shared/channels.ts";
@@ -21,8 +24,9 @@ import type {
 import { atomicWrite, readJson, WriteChain } from "../../files.ts";
 import { splitChunks } from "../../format/chunks.ts";
 import { defaultConfigure, requireFields } from "../configure.ts";
+import { classifyDeliveryError } from "../errors.ts";
 import { createPersistentDeduper } from "../middleware.ts";
-import { loadPackage } from "../runtime-loader.ts";
+import { loadPackage, pluginDirectories } from "../runtime-loader.ts";
 import type {
   AdapterContext,
   ChannelAdapter,
@@ -45,6 +49,7 @@ import {
   buildYachActionCardPayload,
   buildYachLinkPayload,
   buildYachSscardPayload,
+  clampText,
   computeYachStreamTail,
   decodeDataImageUri,
   extractMarkdownImages,
@@ -82,6 +87,9 @@ const RECONNECT_BASE_MS = 5_000;
 const RECONNECT_MAX_MS = 5 * 60_000;
 const MESSAGE_EXPIRY_MS = 30 * 60_000;
 const CARD_ROTATE_MS = 9 * 60_000;
+const DENIED_CACHE_TTL_MS = 30 * 60_000;
+const INBOUND_META_CAP = 500;
+const INBOUND_META_TTL_MS = 30 * 60_000;
 const STREAM_PUSH_CHUNK_CHARS = 2_000;
 const MAX_CHUNK_CHARS = 4_000;
 const MAX_UPLOAD_BYTES = 30 * 1024 * 1024;
@@ -201,13 +209,142 @@ const CAPABILITIES: ChannelCapabilities = {
 };
 
 let cachedSdkCtor: TalMsgClientConstructorLike | null = null;
+const sdkLeakedIntervals = new Set<ReturnType<typeof setInterval>>();
+const sdkLeakedTimeouts = new Set<ReturnType<typeof setTimeout>>();
+const sdkActiveWebSockets = new Set<{ on?: (ev: string, fn: () => void) => void; terminate?: () => void; _socket?: { destroy?: () => void } }>();
+let activeYachAdapters = 0;
+
+function cleanupSharedSdkResources(): void {
+  for (const t of sdkLeakedIntervals) {
+    clearInterval(t);
+  }
+  sdkLeakedIntervals.clear();
+  for (const t of sdkLeakedTimeouts) {
+    clearTimeout(t);
+  }
+  sdkLeakedTimeouts.clear();
+  for (const ws of [...sdkActiveWebSockets]) {
+    try {
+      ws.on?.("error", () => {});
+      ws.terminate?.();
+      ws._socket?.destroy?.();
+    } catch {
+      // ignore teardown errors
+    }
+  }
+  sdkActiveWebSockets.clear();
+}
+
+/**
+ * Load the vendored CJS `tal-msg-sdk` inside an isolated module-scoped timer & WebSocket wrapper.
+ *
+ * Why: vendored `tal-msg-sdk` has two shutdown leaks inside minified code:
+ *   1) `SimpleCache.init()` sets `this.timer = setInterval(...), this.timer = null`, making `destroy()` unable
+ *      to clear the interval; `RemoteLog`/`MessageManager` also create unref-less intervals asynchronously.
+ *   2) `Channel.mUnInit()` defers `proxy.logout()` via `setTimeout(..., 0)` without calling `ws.terminate()`.
+ *
+ * Wrapping only this CJS module's local `setInterval`, `setTimeout`, and `require("ws")` guarantees:
+ *   - zero mutation of `globalThis` timers or the vendored bundle
+ *   - every sync & async SDK timer is `.unref()`'d immediately and cleared on shutdown
+ *   - every SDK WebSocket is deterministically terminated when all Yach adapters stop
+ */
+export function loadVendoredSdkSandboxed(): TalMsgClientConstructorLike | null {
+  for (const dir of pluginDirectories()) {
+    const filePath = join(dir, "server", "channels", "yach", "vendor", "tal-msg-sdk", "index.cjs");
+    if (!existsSync(filePath)) continue;
+    const source = readFileSync(filePath, "utf8");
+    const realRequire = createRequire(filePath);
+    const wrappedRequire = (specifier: string): unknown => {
+      const mod = realRequire(specifier);
+      if (specifier === "ws" && typeof mod === "function") {
+        const RawWs = mod as new (...args: unknown[]) => {
+          on?: (ev: string, fn: (...a: unknown[]) => void) => void;
+          once?: (ev: string, fn: (...a: unknown[]) => void) => void;
+          terminate?: () => void;
+          _socket?: { destroy?: () => void };
+        };
+        return new Proxy(RawWs, {
+          construct(target, args, newTarget) {
+            const ws = Reflect.construct(target, args, newTarget) as {
+              on?: (ev: string, fn: (...a: unknown[]) => void) => void;
+              once?: (ev: string, fn: (...a: unknown[]) => void) => void;
+              terminate?: () => void;
+              _socket?: { destroy?: () => void };
+            };
+            sdkActiveWebSockets.add(ws);
+            ws.once?.("close", () => {
+              sdkActiveWebSockets.delete(ws);
+            });
+            return ws;
+          },
+        });
+      }
+      return mod;
+    };
+    const wrappedSetInterval = ((...args: Parameters<typeof setInterval>) => {
+      const handle = setInterval(...args);
+      (handle as { unref?: () => void }).unref?.();
+      sdkLeakedIntervals.add(handle);
+      return handle;
+    }) as typeof setInterval;
+    const wrappedSetTimeout = ((
+      fn: (...args: unknown[]) => void,
+      delay?: number,
+      ...args: unknown[]
+    ) => {
+      let handle!: ReturnType<typeof setTimeout>;
+      handle = setTimeout(
+        (...cbArgs: unknown[]) => {
+          sdkLeakedTimeouts.delete(handle);
+          fn(...cbArgs);
+        },
+        delay,
+        ...args,
+      );
+      (handle as { unref?: () => void }).unref?.();
+      sdkLeakedTimeouts.add(handle);
+      return handle;
+    }) as typeof setTimeout;
+
+    const cjsModule: { exports: unknown } = { exports: {} };
+    const wrapper = vm.runInThisContext(
+      `(function(exports, require, module, __filename, __dirname, setInterval, setTimeout) {\n${source}\n})`,
+      { filename: filePath },
+    ) as (
+      exports: unknown,
+      require: (id: string) => unknown,
+      module: { exports: unknown },
+      filename: string,
+      dir: string,
+      si: typeof setInterval,
+      st: typeof setTimeout,
+    ) => void;
+    wrapper(
+      cjsModule.exports,
+      wrappedRequire,
+      cjsModule,
+      filePath,
+      dirname(filePath),
+      wrappedSetInterval,
+      wrappedSetTimeout,
+    );
+    const exported = cjsModule.exports as { default?: TalMsgClientConstructorLike } & TalMsgClientConstructorLike;
+    return (exported.default ?? exported) as TalMsgClientConstructorLike;
+  }
+  return null;
+}
 
 async function defaultLoadSdk(): Promise<TalMsgClientConstructorLike> {
   if (!cachedSdkCtor) {
-    const loaded = await loadPackage<{ default?: TalMsgClientConstructorLike } & TalMsgClientConstructorLike>(
-      "./server/channels/yach/vendor/tal-msg-sdk/index.cjs",
-    );
-    cachedSdkCtor = (loaded.default ?? loaded) as TalMsgClientConstructorLike;
+    const sandboxed = loadVendoredSdkSandboxed();
+    if (sandboxed) {
+      cachedSdkCtor = sandboxed;
+    } else {
+      const loaded = await loadPackage<{ default?: TalMsgClientConstructorLike } & TalMsgClientConstructorLike>(
+        "./server/channels/yach/vendor/tal-msg-sdk/index.cjs",
+      );
+      cachedSdkCtor = (loaded.default ?? loaded) as TalMsgClientConstructorLike;
+    }
   }
   return cachedSdkCtor;
 }
@@ -301,7 +438,7 @@ function inferImageExt(contentType: string | null): string {
 
 function markdownTitle(text: string): string {
   const firstLine = text.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "回复";
-  return firstLine.replace(/^[#>*`\-+\s]+/, "").slice(0, 50) || "回复";
+  return clampText(firstLine.replace(/^[#>*`\-+\s]+/, ""), 50) || "回复";
 }
 
 function describeError(error: unknown): string {
@@ -320,20 +457,28 @@ class YachAdapter implements ChannelAdapter {
   readonly #now: () => number;
   readonly #reconnectBaseMs: number;
   readonly #streams = new Map<string, StreamRecord>();
-  readonly #latestInbound = new Map<string, InboundReplyMeta>();
+  readonly #latestInbound = new LRUCache<string, InboundReplyMeta>({
+    max: INBOUND_META_CAP,
+    ttl: INBOUND_META_TTL_MS,
+  });
+  readonly #inboundByMsgId = new LRUCache<string, InboundReplyMeta>({
+    max: INBOUND_META_CAP,
+    ttl: INBOUND_META_TTL_MS,
+  });
 
   #api: YachApiClient | null = null;
   #channel: TalMsgChannelLike | null = null;
   #stopController = new AbortController();
   #reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  #countedActive = false;
   #failCount = 0;
   #abortHandler: (() => void) | null = null;
   #stopped = false;
   #seen = createPersistentDeduper(SEEN_CAP);
   #own = createPersistentDeduper(SEEN_CAP);
   #streamSeq = 0;
-  #cosUploadDenied = false;
-  #externalImageMsgDenied = false;
+  #cosUploadDeniedUntil = 0;
+  #externalImageMsgDeniedUntil = 0;
   #handlers: {
     onNetStatus: (data: unknown) => void;
     onAuthResponse: (data: unknown) => void;
@@ -396,6 +541,10 @@ class YachAdapter implements ChannelAdapter {
     });
     const channel = client.getInstance(TalMsgClient.CHANNEL);
     this.#channel = channel;
+    if (!this.#countedActive) {
+      this.#countedActive = true;
+      activeYachAdapters += 1;
+    }
 
     const onNetStatus = (data: unknown) => this.#onNetStatus(data);
     const onAuthResponse = (data: unknown) => this.#onAuthResponse(data);
@@ -444,7 +593,70 @@ class YachAdapter implements ChannelAdapter {
       } catch (error) {
         this.#ctx.log("warn", `知音楼 Channel SDK 停止时 unInit 失败：${describeError(error)}`);
       }
+      // Work around vendored tal-msg-sdk quirk: `mUnInit()` defers `proxy.logout()` via `setTimeout(..., 0)`
+      // and leaves the underlying `ws` TLSSocket / business `heartbeatManager` ref'd during shutdown, causing
+      // Paseo's 2000ms soft-shutdown timer to SIGTERM the plugin worker. Deterministically tear them down here.
+      try {
+        const chAny = this.#channel as unknown as {
+          core?: {
+            heartbeatManager?: { stop?: () => void };
+            remoteLog?: { sendMessageTask?: ReturnType<typeof setInterval> | null; destroy?: () => void };
+            messageManager?: { timer?: Map<unknown, ReturnType<typeof setInterval>> };
+            timers?: Map<unknown, ReturnType<typeof setTimeout>> | Record<string, ReturnType<typeof setTimeout>>;
+            proxy?: {
+              logout?: () => void;
+              closeConn?: () => void;
+              heartbeatManager?: { stop?: () => void };
+              remoteLog?: { sendMessageTask?: ReturnType<typeof setInterval> | null; destroy?: () => void };
+              conn?: {
+                clearConnectTimeout?: () => void;
+                close?: () => void;
+                websocket?: {
+                  on?: (ev: string, fn: () => void) => void;
+                  terminate?: () => void;
+                  close?: () => void;
+                  _socket?: { destroy?: () => void; unref?: () => void };
+                };
+              };
+            };
+          };
+        };
+        const core = chAny.core;
+        core?.heartbeatManager?.stop?.();
+        if (core?.remoteLog?.sendMessageTask) clearInterval(core.remoteLog.sendMessageTask);
+        core?.remoteLog?.destroy?.();
+        if (core?.messageManager?.timer instanceof Map) {
+          for (const t of core.messageManager.timer.values()) clearInterval(t);
+          core.messageManager.timer.clear();
+        }
+        if (core?.timers instanceof Map) {
+          for (const t of core.timers.values()) clearTimeout(t);
+          core.timers.clear();
+        }
+        const proxy = core?.proxy;
+        proxy?.heartbeatManager?.stop?.();
+        if (proxy?.remoteLog?.sendMessageTask) clearInterval(proxy.remoteLog.sendMessageTask);
+        proxy?.remoteLog?.destroy?.();
+        proxy?.logout?.();
+        proxy?.closeConn?.();
+        const ws = proxy?.conn?.websocket;
+        if (ws) {
+          ws.on?.("error", () => {});
+          ws.terminate?.();
+          ws._socket?.destroy?.();
+        }
+        proxy?.conn?.clearConnectTimeout?.();
+      } catch {
+        // best-effort teardown of internal SDK handles
+      }
       this.#channel = null;
+    }
+    if (this.#countedActive) {
+      this.#countedActive = false;
+      activeYachAdapters = Math.max(0, activeYachAdapters - 1);
+      if (activeYachAdapters === 0) {
+        cleanupSharedSdkResources();
+      }
     }
     this.#handlers = null;
     await this.#writeChain.drain().catch(() => {});
@@ -489,7 +701,7 @@ class YachAdapter implements ChannelAdapter {
     if (outbound.card) {
       let effectiveCard = outbound.card;
       const hasFallbackCoverUrl = Boolean(effectiveCard.coverImageUrl && /^https?:\/\//i.test(effectiveCard.coverImageUrl));
-      if (effectiveCard.coverImagePath && existsSync(effectiveCard.coverImagePath) && !(this.#cosUploadDenied && hasFallbackCoverUrl)) {
+      if (effectiveCard.coverImagePath && existsSync(effectiveCard.coverImagePath) && !(this.#isCosUploadDenied() && hasFallbackCoverUrl)) {
         try {
           const data = await readFile(effectiveCard.coverImagePath);
           if (data.byteLength > 0 && data.byteLength <= MAX_UPLOAD_BYTES) {
@@ -503,8 +715,9 @@ class YachAdapter implements ChannelAdapter {
             effectiveCard = { ...effectiveCard, coverImageUrl: cosUrl };
           }
         } catch (error) {
+          const classified = classifyDeliveryError("yach", error);
           const msg = describeError(error);
-          if (msg.includes("170012")) this.#cosUploadDenied = true;
+          if (classified.code === "170012" || msg.includes("170012")) this.#markCosUploadDenied();
           this.#ctx.log("warn", `知音楼卡片封面 COS 上传失败，回退已有链接：${msg}`);
         }
       }
@@ -525,8 +738,22 @@ class YachAdapter implements ChannelAdapter {
     if (!messageId.trim()) return;
     const api = this.#requireApi();
     const { toId, conversationType } = resolveYachTarget(chatId);
-    // 官方 /normal/message/sscard/update 当前仅支持私聊 (conversation_type=1)。
-    if (conversationType !== "1") return;
+    // 官方 /normal/message/sscard/update 当前仅支持私聊 (conversation_type=1)；
+    // 群聊降级发送一条简洁文本状态回执，确保群聊审批与操作有明确反馈。
+    if (conversationType !== "1") {
+      const rawTitle = (card.title || "").trim();
+      const summary = rawTitle
+        ? (/^[✅❌⚠️🔔⏳]/.test(rawTitle) ? rawTitle : `✅ ${rawTitle}`)
+        : (text.trim() ? `✅ ${text.trim()}` : "✅ 已处理");
+      const receipt = clampText(summary, 200);
+      const sentId = await api.sendMessage({
+        toId,
+        conversationType,
+        payload: { msgtype: "text", text: { content: receipt } },
+      });
+      if (sentId) this.#rememberOwn(sentId);
+      return;
+    }
     const payload = buildYachSscardPayload(text, card);
     try {
       await api.updateSscard({
@@ -536,7 +763,12 @@ class YachAdapter implements ChannelAdapter {
         payload,
       });
     } catch (error) {
-      // 若机器人尚未在开放平台开通 sscard/update 权限（如 code=170013），降级发送一张状态回执卡确保用户可见结果。
+      const classified = classifyDeliveryError("yach", error);
+      // 特例：若机器人尚未在开放平台开通 sscard/update 权限（code=170013），或格式不兼容（FORMAT_UNSUPPORTED），
+      // 降级发送一张状态回执卡确保用户可见结果；其余不可恢复/瞬时/不确定错误直接短路抛出。
+      if (classified.code !== "170013" && classified.errorClass !== "FORMAT_UNSUPPORTED") {
+        throw error;
+      }
       this.#ctx.log("warn", `知音楼原地更新 sscard 失败，降级补发结果卡片：${describeError(error)}`);
       await this.#sendCardWithFallback(api, toId, conversationType, text, { ...card, style: "interactive" });
     }
@@ -584,6 +816,10 @@ class YachAdapter implements ChannelAdapter {
         if (msgId) this.#rememberOwn(msgId);
         return msgId;
       } catch (cardError) {
+        const classified = classifyDeliveryError("yach", cardError);
+        if (classified.errorClass !== "FORMAT_UNSUPPORTED") {
+          throw cardError;
+        }
         this.#ctx.log("warn", `知音楼 ${tier} 发送失败，降级 ${nextTier}：${describeError(cardError)}`);
       }
     }
@@ -615,7 +851,11 @@ class YachAdapter implements ChannelAdapter {
       if (msgId) this.#rememberOwn(msgId);
       return msgId;
     } catch (markdownError) {
-      // 若 markdown 消息被平台拒收，回退纯文本重试一次。
+      const classified = classifyDeliveryError("yach", markdownError);
+      if (classified.errorClass !== "FORMAT_UNSUPPORTED") {
+        throw markdownError;
+      }
+      // 若 markdown 消息被平台格式拒收，回退纯文本重试一次。
       this.#ctx.log("warn", `知音楼 markdown 发送失败，回退纯文本：${describeError(markdownError)}`);
       const msgId = await api.sendMessage({
         toId,
@@ -649,7 +889,7 @@ class YachAdapter implements ChannelAdapter {
           if (sent.messageId) lastMsgId = sent.messageId;
         } else if (img.kind === "data") {
           const decoded = decodeDataImageUri(img.source);
-          if (decoded && !(this.#cosUploadDenied && img.hostedUrl)) {
+          if (decoded && !(this.#isCosUploadDenied() && img.hostedUrl)) {
             try {
               const filename = `image${decoded.ext}`;
               const cosUrl = await api.uploadMedia({
@@ -672,8 +912,13 @@ class YachAdapter implements ChannelAdapter {
               }
               continue;
             } catch (cosErr) {
-              if (describeError(cosErr).includes("170012")) this.#cosUploadDenied = true;
-              if (!img.hostedUrl) throw cosErr;
+              const classified = classifyDeliveryError("yach", cosErr);
+              if (classified.code === "170012" || describeError(cosErr).includes("170012")) {
+                this.#markCosUploadDenied();
+              }
+              if (!img.hostedUrl || (classified.code !== "170012" && classified.errorClass !== "FORMAT_UNSUPPORTED")) {
+                throw cosErr;
+              }
             }
           }
           if (img.hostedUrl) {
@@ -747,13 +992,21 @@ class YachAdapter implements ChannelAdapter {
     const cosType = kind === "file" ? "file" : "image";
 
     let mediaUrl: string | null = null;
-    if (data && !(this.#cosUploadDenied && kind === "image" && fallbackUrl)) {
+    if (data && !(this.#isCosUploadDenied() && kind === "image" && fallbackUrl)) {
       try {
         mediaUrl = await api.uploadMedia({ filename, data, contentType, cosType });
       } catch (error) {
+        const classified = classifyDeliveryError("yach", error);
         const msg = describeError(error);
-        if (msg.includes("170012")) this.#cosUploadDenied = true;
-        if (kind === "image" && fallbackUrl) {
+        if (classified.code === "170012" || msg.includes("170012")) {
+          this.#markCosUploadDenied();
+        }
+        // 特例：COS 无权限（code=170012）或格式不兼容时降级托管外链；其余不可恢复/瞬时错误短路抛出。
+        if (
+          kind === "image" &&
+          fallbackUrl &&
+          (classified.code === "170012" || classified.errorClass === "FORMAT_UNSUPPORTED")
+        ) {
           this.#ctx.log("warn", `知音楼 COS 上传图片失败，回退公网托管链接：${msg}`);
           mediaUrl = fallbackUrl;
         } else {
@@ -804,16 +1057,19 @@ class YachAdapter implements ChannelAdapter {
         actionLabel: "查看高清原图",
       });
 
-    if (isExternalFallbackImage && this.#externalImageMsgDenied) {
+    if (isExternalFallbackImage && this.#isExternalImageMsgDenied()) {
       msgId = await sendAsCoverCard();
     } else {
       try {
         msgId = await api.sendMessage({ toId, conversationType, payload });
       } catch (error) {
-        if (kind !== "image" || !fallbackUrl) throw error;
+        const classified = classifyDeliveryError("yach", error);
+        if (kind !== "image" || !fallbackUrl || classified.errorClass !== "FORMAT_UNSUPPORTED") {
+          throw error;
+        }
         const msg = describeError(error);
-        if (isExternalFallbackImage && (msg.includes("20007") || msg.includes("10003"))) {
-          this.#externalImageMsgDenied = true;
+        if (isExternalFallbackImage && (classified.code === "20007" || classified.code === "10003")) {
+          this.#markExternalImageMsgDenied();
         }
         this.#ctx.log("warn", `知音楼原生图片消息发送失败，降级封面卡片发送：${msg}`);
         msgId = await sendAsCoverCard();
@@ -826,18 +1082,18 @@ class YachAdapter implements ChannelAdapter {
   async addReaction(messageId: string, chatId: string, emoji: string): Promise<void> {
     const api = this.#requireApi();
     const { toId, conversationType } = resolveYachTarget(chatId);
-    const latest = this.#latestInbound.get(chatId);
-    const fromUserId = latest?.fromUserId ?? toId;
+    const meta = this.#resolveInboundMeta(chatId, messageId);
+    const fromUserId = meta?.fromUserId ?? toId;
     await api.toggleExpression({
-      sessionId: toId,
-      sessionType: conversationType,
-      msgId: messageId,
+      sessionId: meta?.sessionId ?? toId,
+      sessionType: meta?.sessionType ?? conversationType,
+      msgId: meta?.expressionMsgId ?? messageId,
       expression: emoji,
       fromUserId,
     });
   }
 
-  async streamStart(chatId: string): Promise<{ streamId: string }> {
+  async streamStart(chatId: string, replyToId?: string): Promise<{ streamId: string }> {
     const api = this.#requireApi();
     const { toId, conversationType } = resolveYachTarget(chatId);
     const streamId = `yach-stream-${++this.#streamSeq}`;
@@ -847,7 +1103,7 @@ class YachAdapter implements ChannelAdapter {
     }
 
     const expression = this.#typingExpression();
-    const expressionMeta = expression ? (this.#latestInbound.get(chatId) ?? null) : null;
+    const expressionMeta = expression ? this.#resolveInboundMeta(chatId, replyToId) : null;
     let expressionActive = false;
     if (expression && expressionMeta) {
       try {
@@ -869,6 +1125,21 @@ class YachAdapter implements ChannelAdapter {
     try {
       cardMsgId = await api.createStreamCard({ toId, sessionType: conversationType });
     } catch (error) {
+      const classified = classifyDeliveryError("yach", error);
+      if (classified.errorClass === "PERMANENT") {
+        if (expressionActive && expression && expressionMeta) {
+          await api
+            .toggleExpression({
+              sessionId: expressionMeta.sessionId,
+              sessionType: expressionMeta.sessionType,
+              msgId: expressionMeta.expressionMsgId,
+              expression,
+              fromUserId: expressionMeta.fromUserId,
+            })
+            .catch(() => {});
+        }
+        throw error;
+      }
       broken = true;
       this.#ctx.log("warn", `知音楼流式卡片创建失败，完成时将降级普通消息发送：${describeError(error)}`);
     }
@@ -955,19 +1226,32 @@ class YachAdapter implements ChannelAdapter {
           toPush = extracted.cleanedText;
           if (!toPush) return;
         }
+        let remainingPrefix = "";
         if (record.lastPushWasStatus) {
           record.lastPushWasStatus = false;
           if (record.pushedText && !record.pushedText.endsWith("\n\n") && !toPush.startsWith("\n")) {
+            remainingPrefix = "\n\n";
             toPush = `\n\n${toPush}`;
           }
         }
         for (const chunk of splitChunks(toPush, STREAM_PUSH_CHUNK_CHARS)) {
           await api.pushStreamContent({ msgId: record.cardMsgId, content: chunk });
           record.pushedText += chunk;
+          let contentPart = chunk;
+          if (remainingPrefix) {
+            if (contentPart.startsWith(remainingPrefix)) {
+              contentPart = contentPart.slice(remainingPrefix.length);
+              remainingPrefix = "";
+            } else {
+              const overlap = Math.min(remainingPrefix.length, contentPart.length);
+              contentPart = contentPart.slice(overlap);
+              remainingPrefix = remainingPrefix.slice(overlap);
+            }
+          }
+          record.pushedContentText += contentPart;
           record.pushCount += 1;
-          record.streamedChars += chunk.length;
+          record.streamedChars += contentPart.length;
         }
-        record.pushedContentText += toPush;
       } catch (error) {
         record.broken = true;
         this.#ctx.log("warn", `知音楼流式增量推送失败，完成时将降级普通消息：${describeError(error)}`);
@@ -1021,16 +1305,28 @@ class YachAdapter implements ChannelAdapter {
           ? computeYachStreamTail(record.pushedContentText, finalBody)
           : finalBody;
         if (tail) {
-          const prefixedTail =
-            record.lastPushWasStatus && record.pushedText && !record.pushedText.endsWith("\n\n") && !tail.startsWith("\n")
-              ? `\n\n${tail}`
-              : tail;
+          const needsStatusGap =
+            record.lastPushWasStatus && record.pushedText && !record.pushedText.endsWith("\n\n") && !tail.startsWith("\n");
+          const prefixedTail = needsStatusGap ? `\n\n${tail}` : tail;
           record.lastPushWasStatus = false;
+          let remainingPrefix = needsStatusGap ? "\n\n" : "";
           for (const chunk of splitChunks(prefixedTail, STREAM_PUSH_CHUNK_CHARS)) {
             await api.pushStreamContent({ msgId: record.cardMsgId, content: chunk });
             record.pushedText += chunk;
+            let contentPart = chunk;
+            if (remainingPrefix) {
+              if (contentPart.startsWith(remainingPrefix)) {
+                contentPart = contentPart.slice(remainingPrefix.length);
+                remainingPrefix = "";
+              } else {
+                const overlap = Math.min(remainingPrefix.length, contentPart.length);
+                contentPart = contentPart.slice(overlap);
+                remainingPrefix = remainingPrefix.slice(overlap);
+              }
+            }
+            record.pushedContentText += contentPart;
+            record.streamedChars += contentPart.length;
           }
-          record.pushedContentText += tail;
         }
         await api.closeStreamCard(record.cardMsgId).catch((error) => {
           this.#ctx.log("warn", `知音楼关闭流式卡片失败：${describeError(error)}`);
@@ -1045,6 +1341,7 @@ class YachAdapter implements ChannelAdapter {
         }
         return { messageId: record.cardMsgId };
       } catch (error) {
+        record.broken = true;
         this.#ctx.log("warn", `知音楼流式推送失败，降级普通消息发送：${describeError(error)}`);
         await api.closeStreamCard(record.cardMsgId).catch(() => {});
       }
@@ -1053,11 +1350,22 @@ class YachAdapter implements ChannelAdapter {
       await api.closeStreamCard(record.cardMsgId).catch(() => {});
     }
 
+    if (record.cardMsgId && record.streamedChars > 0) {
+      this.#rememberOwn(record.cardMsgId);
+    }
+
     const fallbackText = cleanedText || (allImages.length > 0 ? "" : text);
+    // 已向流式卡片推过前半段后中途断流时，仅补发未推尾段，避免关掉半截卡后整篇全文复读刷屏。
+    const textToSend =
+      record.broken && record.streamedChars > 0 && record.pushedContentText
+        ? computeYachStreamTail(record.pushedContentText, fallbackText)
+        : fallbackText;
     let fallbackMsgId: string | undefined;
-    if (fallbackText.trim()) {
-      const fallback = await this.sendText({ chatId: record.chatId, text: fallbackText });
+    if (textToSend.trim()) {
+      const fallback = await this.sendText({ chatId: record.chatId, text: textToSend });
       fallbackMsgId = fallback.messageId;
+    } else if (record.cardMsgId && record.streamedChars > 0) {
+      fallbackMsgId = record.cardMsgId;
     }
     if (allImages.length > 0) {
       const imgMsgId = await this.#sendExtractedImages(record.chatId, record.toId, record.sessionType, allImages);
@@ -1140,12 +1448,15 @@ class YachAdapter implements ChannelAdapter {
   #scheduleReconnect(reason: string): void {
     if (this.#stopped || this.#reconnectTimer !== null) return;
     this.#failCount += 1;
-    const delay = Math.min(this.#reconnectBaseMs * 2 ** (this.#failCount - 1), RECONNECT_MAX_MS);
+    const cap = Math.min(this.#reconnectBaseMs * 2 ** (this.#failCount - 1), RECONNECT_MAX_MS);
+    const minDelay = Math.min(1_000, this.#reconnectBaseMs);
+    const delay = Math.max(minDelay, Math.round(Math.random() * cap));
     this.#ctx.log("warn", `知音楼长连接触发重连（${reason}），${delay}ms 后第 ${this.#failCount} 次重试`);
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = null;
       if (!this.#stopped) this.#doInit(true);
     }, delay);
+    this.#reconnectTimer.unref?.();
   }
 
   #onNetStatus(data: unknown): void {
@@ -1165,6 +1476,7 @@ class YachAdapter implements ChannelAdapter {
       return;
     }
     if (statusNum === NET_STATUS_DISCONNECTED) {
+      this.#ctx.onError(new Error("知音楼长连接已断开，正在尝试重连"));
       this.#scheduleReconnect(`netStatus=${statusNum}`);
     }
   }
@@ -1239,12 +1551,17 @@ class YachAdapter implements ChannelAdapter {
       }
     }
 
-    this.#latestInbound.set(chatId, {
+    const inboundMeta: InboundReplyMeta = {
       expressionMsgId: message.msgIdClient || messageId,
       fromUserId: senderId,
       sessionId: toId,
       sessionType: conversationType,
-    });
+    };
+    this.#latestInbound.set(chatId, inboundMeta);
+    this.#inboundByMsgId.set(messageId, inboundMeta);
+    if (message.msgIdClient && message.msgIdClient !== messageId) {
+      this.#inboundByMsgId.set(message.msgIdClient, inboundMeta);
+    }
 
     const rawBody = resolveYachMessageBody({ ...message, content });
     const text = isGroup ? stripYachBotMention(rawBody, message.chatbotUserName) : rawBody;
@@ -1372,6 +1689,30 @@ class YachAdapter implements ChannelAdapter {
       this.#ctx.log("warn", `知音楼入站媒体下载失败，已跳过：${describeError(error)}`);
       return [];
     }
+  }
+
+  #isCosUploadDenied(): boolean {
+    return this.#now() < this.#cosUploadDeniedUntil;
+  }
+
+  #markCosUploadDenied(): void {
+    this.#cosUploadDeniedUntil = this.#now() + DENIED_CACHE_TTL_MS;
+  }
+
+  #isExternalImageMsgDenied(): boolean {
+    return this.#now() < this.#externalImageMsgDeniedUntil;
+  }
+
+  #markExternalImageMsgDenied(): void {
+    this.#externalImageMsgDeniedUntil = this.#now() + DENIED_CACHE_TTL_MS;
+  }
+
+  #resolveInboundMeta(chatId: string, replyToId?: string): InboundReplyMeta | null {
+    if (replyToId) {
+      const exact = this.#inboundByMsgId.get(replyToId);
+      if (exact) return exact;
+    }
+    return this.#latestInbound.get(chatId) ?? null;
   }
 
   #requireApi(): YachApiClient {

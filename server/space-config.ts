@@ -19,7 +19,7 @@ import {
   type BotConfig,
   type SpaceCapabilitiesConfig,
 } from "../shared/config.ts";
-import { resolveEffectiveToolPolicy } from "./tool-policy.ts";
+import { resolveEffectiveToolCatalog, resolveEffectiveToolPolicy } from "./tool-policy.ts";
 import { atomicWrite } from "./files.ts";
 
 export const CAPABILITIES_JSON_FILE = "capabilities.json";
@@ -33,32 +33,45 @@ const CATEGORY_LABELS: Record<string, string> = {
   custom: "自定义工具",
 };
 
-/** Render human- and LLM-readable `TOOLS.md` prompt from structured `capabilities.json`. */
-export function renderToolsMarkdown(botName: string, raw: SpaceCapabilitiesConfig): string {
+export interface ToolsMarkdownRuntimeHints {
+  hasSpacePath?: boolean;
+  hasMediaPublisher?: boolean;
+  hasSendCard?: boolean;
+  hasGenerateImages?: boolean;
+  hasOpenImageStudio?: boolean;
+  hasPaseoAdmin?: boolean;
+  hasKnowledgeDeps?: boolean;
+}
+
+/** Render human- and LLM-readable `TOOLS.md` prompt from structured `capabilities.json` intersected with `botConfig`. */
+export function renderToolsMarkdown(
+  botName: string,
+  raw: SpaceCapabilitiesConfig,
+  botConfig?: BotConfig | null,
+  runtimeHints?: ToolsMarkdownRuntimeHints,
+): string {
   const cfg = spaceCapabilitiesSchema.parse(raw);
+  const catalog = resolveEffectiveToolCatalog({
+    bot: botConfig ?? undefined,
+    spaceCaps: cfg,
+    hasSpacePath: runtimeHints?.hasSpacePath ?? true,
+    hasMediaPublisher: runtimeHints?.hasMediaPublisher ?? true,
+    hasSendCard: runtimeHints?.hasSendCard ?? true,
+    hasGenerateImages: runtimeHints?.hasGenerateImages ?? true,
+    hasOpenImageStudio: runtimeHints?.hasOpenImageStudio ?? true,
+    hasPaseoAdmin: runtimeHints?.hasPaseoAdmin ?? true,
+    hasKnowledgeDeps: runtimeHints?.hasKnowledgeDeps ?? true,
+  });
+
   const lines: string[] = [
     `# ${botName} · 能力配置与工具指引`,
     "",
-    "> 本文件由 Bot Console 根据同目录 `capabilities.json` 自动生成。你可以随时直接读取本文件或 `capabilities.json` 获取完整配置后再决定行动步骤。",
+    "> 本文件由 Bot Console 根据同目录 `capabilities.json` 与机器人安全策略交集自动生成。你可以随时直接读取本文件或 `capabilities.json` 获取完整配置后再决定行动步骤。",
     "",
     "## 内置运行时能力",
   ];
 
-  const builtins: string[] = [];
-  if (cfg.builtin.memory) {
-    builtins.push("- **长期记忆**：可使用 `im_memory_search` / `im_memory_save` / `im_memory_forget` 检索和沉淀私域长期记忆。");
-  }
-  if (cfg.builtin.scheduler) {
-    builtins.push("- **定时任务**：可使用 `im_schedule_create` / `im_schedule_list` / `im_schedule_update` / `im_schedule_toggle` / `im_schedule_delete` / `im_schedule_run` 全生命周期管理提醒与定时任务。");
-  }
-  if (cfg.builtin.a2a) {
-    builtins.push("- **同伴协作（A2A）**：可使用 `im_bots_list` 发现同伴机器人，并通过 `im_bot_ask` 委派专业问题。");
-  }
-  if (cfg.builtin.knowledge && cfg.knowledgeNamespaces.length > 0) {
-    builtins.push(
-      `- **静态知识库检索**：可使用 \`im_knowledge_search\` / \`im_knowledge_read\` 检索已挂载的只读知识域（${cfg.knowledgeNamespaces.map((ns) => `\`${ns}\``).join("、")}）。`,
-    );
-  }
+  const builtins = catalog.groups.map((group) => `- **${group.title}**：${group.description}`);
   if (!builtins.length) {
     builtins.push("- 当前未启用额外内置扩展工具，仅执行常规对话与 Space 内文件协作。");
   }
@@ -141,7 +154,7 @@ export async function readSpaceCapabilities(
       spacePath: null,
       exists: false,
       capabilities,
-      toolsMarkdown: renderToolsMarkdown(botName, capabilities),
+      toolsMarkdown: renderToolsMarkdown(botName, capabilities, legacyBotConfig),
     };
   }
   const normalized = resolve(spaceRoot);
@@ -165,7 +178,7 @@ export async function readSpaceCapabilities(
     toolsMarkdown = await readFile(mdPath, "utf8").catch(() => "");
   }
   if (!toolsMarkdown.trim()) {
-    toolsMarkdown = renderToolsMarkdown(botName, capabilities);
+    toolsMarkdown = renderToolsMarkdown(botName, capabilities, legacyBotConfig);
   }
 
   return {
@@ -181,6 +194,7 @@ export async function saveSpaceCapabilities(
   spaceRoot: string,
   botName: string,
   input: SpaceCapabilitiesConfig,
+  botConfig?: BotConfig | null,
 ): Promise<{
   spacePath: string;
   capabilities: SpaceCapabilitiesConfig;
@@ -193,7 +207,7 @@ export async function saveSpaceCapabilities(
     version: 1,
     updatedAt: new Date().toISOString(),
   });
-  const toolsMarkdown = renderToolsMarkdown(botName, capabilities);
+  const toolsMarkdown = renderToolsMarkdown(botName, capabilities, botConfig);
 
   await atomicWrite(join(normalized, CAPABILITIES_JSON_FILE), capabilities);
   await writeFile(join(normalized, TOOLS_MD_FILE), toolsMarkdown, "utf8");

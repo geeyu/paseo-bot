@@ -48,6 +48,7 @@ export class ManagerSpaceService {
         description: botCfg.identity.description,
         skills: botCfg.identity.skills,
         greeting: botCfg.identity.greeting,
+        botConfig: botCfg,
       }).catch(() => {});
     }
     const snapshot = await readSpaceSnapshot(spacePath);
@@ -96,7 +97,7 @@ export class ManagerSpaceService {
     toolsMarkdown: string;
   }> {
     const { connection, spacePath } = await this.requireSpacePath(id);
-    const saved = await saveSpaceCapabilities(spacePath, connection.name, capabilities);
+    const saved = await saveSpaceCapabilities(spacePath, connection.name, capabilities, resolveBotConfig(connection.bot));
     await this.deps.registry.mutate(connection.id, (cur) => ({ ...cur, revision: cur.revision + 1 }));
     this.deps.emitChange("space_saved", connection.id);
     return { ok: true, ...saved };

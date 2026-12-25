@@ -94,13 +94,26 @@ export interface ImageSubagentDeps {
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }
 
-/** Reject privileged subagent modes (`full-access`) while allowing omitted or non-privileged modes. */
+/** Explicit allowlist of non-privileged modes permitted for image subagents. */
+const ALLOWED_SUBAGENT_MODE_IDS = new Set([
+  "default",
+  "plan",
+  "read-only",
+  "readonly",
+  "workspace-write",
+  "auto-edit",
+  "safe",
+]);
+
+/** Strictly allowlist non-privileged subagent modes; reject `full`, `full-access`, `full_access`, `bypassPermissions`, and any unknown mode. */
 export function normalizeSubagentModeId(raw?: string | null): string | undefined {
   const trimmed = raw?.trim();
   if (!trimmed) return undefined;
   const lowered = trimmed.toLowerCase();
-  if (lowered === "full-access" || lowered === "full_access") {
-    throw new UserFacingError("生图子 Agent 禁止使用 full-access 权限模式。");
+  if (!ALLOWED_SUBAGENT_MODE_IDS.has(lowered)) {
+    throw new UserFacingError(
+      `生图子 Agent 仅允许受限权限模式（${[...ALLOWED_SUBAGENT_MODE_IDS].join(" / ")}），已拦截：${trimmed}`,
+    );
   }
   return trimmed;
 }

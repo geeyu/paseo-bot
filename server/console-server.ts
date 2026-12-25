@@ -30,6 +30,7 @@ import {
   schedulesUpsertRpc,
   spaceFileNameSchema,
   webhooksUpsertRpc,
+  type AlertIncidentView,
   type ConnectionView,
   type ConsoleInfo,
   type ImEvent,
@@ -38,6 +39,7 @@ import {
   type MemoryEntry,
   type MemoryHit,
   type MemoryOverviewSnapshot,
+  type OutboundQueueItemView,
   type SpaceFileName,
   type SpaceFilesSnapshot,
 } from "../shared/contracts.ts";
@@ -147,6 +149,16 @@ export interface ConsoleHandlers {
   listSnapshots?: (limit?: number) => Promise<{ snapshots: SnapshotSummary[] }>;
   rollbackSnapshot?: (id: string) => Promise<{ rolledBack: boolean; botCount: number }>;
   getCompat?: () => import("../shared/contracts.ts").RuntimeCompat | null;
+  isDaemonHealthy?: () => boolean;
+  listOutbox?: (options?: { botId?: string; status?: string; limit?: number }) => { items: OutboundQueueItemView[] };
+  replayOutbox?: (
+    id: string,
+    options?: { targetChatId?: string },
+  ) => Promise<{ ok: boolean; record: OutboundQueueItemView | null; detail: string }>;
+  forwardOutboxToOwner?: (id: string) => Promise<{ ok: boolean; detail: string }>;
+  discardOutbox?: (id: string) => { ok: boolean; record: OutboundQueueItemView | null };
+  listAlerts?: (options?: { state?: string; botId?: string; limit?: number }) => { alerts: AlertIncidentView[] };
+  ackAlert?: (id: string) => { ok: boolean; alert: AlertIncidentView | null };
   subscribeEvents: (listener: (event: ImEvent) => void) => () => void;
   eventSnapshot: (reason?: string, connectionId?: string | null) => ImEvent;
 }
@@ -452,11 +464,25 @@ export class BotConsoleServer {
     if (!server) return;
 
     await new Promise<void>((resolveClose) => {
-      try {
-        (server as HttpServer & { closeIdleConnections?: () => void }).closeIdleConnections?.();
-        server.close(() => resolveClose());
-      } catch {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(forceTimer);
         resolveClose();
+      };
+      const forceTimer = setTimeout(finish, 1_500);
+      forceTimer.unref?.();
+      try {
+        server.close(finish);
+        const closable = server as HttpServer & {
+          closeIdleConnections?: () => void;
+          closeAllConnections?: () => void;
+        };
+        closable.closeIdleConnections?.();
+        closable.closeAllConnections?.();
+      } catch {
+        finish();
       }
     });
   }
@@ -560,9 +586,10 @@ export class BotConsoleServer {
 
   #scheduleRestart(reason: string): void {
     if (this.#stopping || !this.#started || this.#restartTimer) return;
-    const delay = this.#backoffMs;
+    const minDelay = Math.min(200, Math.max(20, Math.round(this.#backoffMs * 0.5)));
+    const delay = Math.max(minDelay, Math.round(Math.random() * this.#backoffMs));
     const maxBackoff = this.#options.maxBackoffMs ?? MAX_BACKOFF_MS;
-    this.#backoffMs = Math.min(maxBackoff, Math.max(200, Math.round(this.#backoffMs * 2)));
+    this.#backoffMs = Math.min(maxBackoff, Math.max(minDelay, Math.round(this.#backoffMs * 2)));
     this.#options.log?.("warn", `内置 Bot Console 守护计划在 ${delay}ms 后重启（原因：${reason}）`);
     this.#restartTimer = setTimeout(() => {
       this.#restartTimer = null;
@@ -580,17 +607,35 @@ export class BotConsoleServer {
     const app = new Hono();
     const h = this.#options.handlers;
 
-    // CSRF hardening: reject cross-site browser requests and non-JSON mutating payloads (blocks `text/plain` simple-POST drive-by attacks).
+    // CSRF hardening: reject cross-site & same-site cross-port browser requests, verify Origin matches Host,
+    // and enforce application/json for any mutating request carrying a body.
     app.use("/api/*", async (c, next) => {
       const method = c.req.method.toUpperCase();
       if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
-        const secFetchSite = (c.req.header("sec-fetch-site") ?? "").toLowerCase();
-        if (secFetchSite === "cross-site") {
-          return c.json({ ok: false, error: "拒绝跨站请求（CSRF 防护）。" }, 403);
+        const secFetchSite = (c.req.header("sec-fetch-site") ?? "").trim().toLowerCase();
+        if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+          return c.json({ ok: false, error: "拒绝跨站或跨端口请求（CSRF 防护）。" }, 403);
         }
-        const contentLen = Number.parseInt(c.req.header("content-length") ?? "0", 10);
-        const contentType = (c.req.header("content-type") ?? "").toLowerCase();
-        if (contentLen > 0 && contentType && !contentType.includes("application/json")) {
+        const origin = (c.req.header("origin") ?? "").trim();
+        if (origin) {
+          const expectedHost = (c.req.header("x-forwarded-host") || c.req.header("host") || "")
+            .split(",")[0]
+            ?.trim()
+            .toLowerCase();
+          try {
+            const originHost = new URL(origin).host.toLowerCase();
+            if (!expectedHost || originHost !== expectedHost) {
+              return c.json({ ok: false, error: "拒绝非同源 Origin 请求（CSRF 防护）。" }, 403);
+            }
+          } catch {
+            return c.json({ ok: false, error: "非法 Origin 请求头（CSRF 防护）。" }, 403);
+          }
+        }
+        const contentLenRaw = c.req.header("content-length");
+        const contentLen = contentLenRaw ? Number.parseInt(contentLenRaw, 10) : 0;
+        const hasTransferEncoding = Boolean((c.req.header("transfer-encoding") ?? "").trim());
+        const contentType = (c.req.header("content-type") ?? "").trim().toLowerCase();
+        if ((contentLen > 0 || hasTransferEncoding) && !contentType.includes("application/json")) {
           return c.json({ ok: false, error: "仅接受 application/json 请求体。" }, 415);
         }
       }
@@ -599,10 +644,11 @@ export class BotConsoleServer {
 
     app.get("/healthz", (c) => {
       const compat = h.getCompat?.() ?? null;
+      const daemonConnected = h.isDaemonHealthy ? Boolean(h.isDaemonHealthy()) : true;
       return c.json({
         ok: true,
         service: "paseo-bot-console",
-        daemonConnected: true,
+        daemonConnected,
         embedded: true,
         supervised: true,
         restarts: this.#restarts,
@@ -620,6 +666,8 @@ export class BotConsoleServer {
         const runsRes = h.listScheduleRuns({ limit: 40 });
         const webhooksRes = h.listWebhooks();
         const activityRes = h.listRecentActivity({ limit: 40 });
+        const alerts = h.listAlerts?.({ state: "open", limit: 30 }).alerts ?? [];
+        const deadLetters = h.listOutbox?.({ status: "dead_letter", limit: 30 }).items ?? [];
 
         const allViews: ConnectionView[] = [
           ...listRes.channels.flatMap((ch) => ch.connections),
@@ -638,6 +686,8 @@ export class BotConsoleServer {
           webhookBaseUrl: webhooksRes.publicBaseUrl ?? null,
           health: healthRes,
           activity: activityRes.events ?? [],
+          alerts,
+          deadLetters,
         });
       } catch (err) {
         return c.json({ ok: false, error: errMsg(err) }, 502);
@@ -1031,6 +1081,102 @@ export class BotConsoleServer {
         if (!h.rollbackSnapshot) return c.json({ ok: false, error: "当前实例未启用快照回滚" }, 400);
         const res = await h.rollbackSnapshot(c.req.param("id"));
         return c.json({ ok: true, ...res });
+      } catch (err) {
+        return c.json({ ok: false, error: errMsg(err) }, 400);
+      }
+    });
+
+    // ── Outbox Dead-Letters & Owner Alerts ────────────────────────────────
+
+    app.get("/api/outbox", (c) => {
+      try {
+        if (!h.listOutbox) return c.json({ ok: true, items: [] });
+        const botId = c.req.query("botId")?.trim() || undefined;
+        const status = c.req.query("status")?.trim() || undefined;
+        const limit = parseIntQuery(c.req.query("limit"), 30, 1, 100);
+        const res = h.listOutbox({
+          ...(botId ? { botId } : {}),
+          ...(status ? { status } : {}),
+          limit,
+        });
+        return c.json({ ok: true, items: res.items ?? [] });
+      } catch (err) {
+        return c.json({ ok: false, error: errMsg(err) }, 400);
+      }
+    });
+
+    app.post("/api/outbox/:id/replay", async (c) => {
+      try {
+        if (!h.replayOutbox) return c.json({ ok: false, error: "当前实例未启用出站队列重发" }, 400);
+        const body = (await c.req.json().catch(() => ({}))) as { targetChatId?: unknown };
+        const targetChatId =
+          typeof body?.targetChatId === "string" && body.targetChatId.trim()
+            ? body.targetChatId.trim()
+            : undefined;
+        const res = await h.replayOutbox(
+          c.req.param("id"),
+          targetChatId ? { targetChatId } : undefined,
+        );
+        return c.json({
+          ...res,
+          ...(res.ok === false ? { error: res.detail || "重发失败" } : {}),
+        });
+      } catch (err) {
+        return c.json({ ok: false, error: errMsg(err) }, 400);
+      }
+    });
+
+    app.post("/api/outbox/:id/forward", async (c) => {
+      try {
+        if (!h.forwardOutboxToOwner) return c.json({ ok: false, error: "当前实例未启用死信转发" }, 400);
+        const res = await h.forwardOutboxToOwner(c.req.param("id"));
+        return c.json({
+          ...res,
+          ...(res.ok === false ? { error: res.detail || "转发给主人失败" } : {}),
+        });
+      } catch (err) {
+        return c.json({ ok: false, error: errMsg(err) }, 400);
+      }
+    });
+
+    app.post("/api/outbox/:id/discard", (c) => {
+      try {
+        if (!h.discardOutbox) return c.json({ ok: false, error: "当前实例未启用死信丢弃" }, 400);
+        const res = h.discardOutbox(c.req.param("id"));
+        return c.json({
+          ...res,
+          ...(res.ok === false ? { error: "丢弃出站记录失败" } : {}),
+        });
+      } catch (err) {
+        return c.json({ ok: false, error: errMsg(err) }, 400);
+      }
+    });
+
+    app.get("/api/alerts", (c) => {
+      try {
+        if (!h.listAlerts) return c.json({ ok: true, alerts: [] });
+        const state = c.req.query("state")?.trim() || undefined;
+        const botId = c.req.query("botId")?.trim() || undefined;
+        const limit = parseIntQuery(c.req.query("limit"), 30, 1, 100);
+        const res = h.listAlerts({
+          ...(state ? { state } : {}),
+          ...(botId ? { botId } : {}),
+          limit,
+        });
+        return c.json({ ok: true, alerts: res.alerts ?? [] });
+      } catch (err) {
+        return c.json({ ok: false, error: errMsg(err) }, 400);
+      }
+    });
+
+    app.post("/api/alerts/:id/ack", (c) => {
+      try {
+        if (!h.ackAlert) return c.json({ ok: false, error: "当前实例未启用告警确认" }, 400);
+        const res = h.ackAlert(c.req.param("id"));
+        return c.json({
+          ...res,
+          ...(res.ok === false ? { error: "告警确认失败" } : {}),
+        });
       } catch (err) {
         return c.json({ ok: false, error: errMsg(err) }, 400);
       }

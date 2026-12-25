@@ -29,19 +29,6 @@ export function secretPath(id: string): string {
   return join(secretsRoot(), `${id}.json`);
 }
 
-export function pairingRoot(): string {
-  return join(resolveDataRoot(), "pairing");
-}
-
-export function pairingPath(attemptId: string): string {
-  if (!/^[a-z0-9-]{8,64}$/.test(attemptId)) throw new Error(`Invalid pairing attempt id: ${attemptId}`);
-  return join(pairingRoot(), `${attemptId}.json`);
-}
-
-export function mediaInboxRoot(): string {
-  return join(resolveDataRoot(), "media-inbox");
-}
-
 export function sharedMediaRoot(): string {
   return join(resolveDataRoot(), "shared-media");
 }
@@ -60,10 +47,6 @@ export function webhooksPath(): string {
 
 export function snapshotsRoot(): string {
   return join(resolveDataRoot(), "snapshots");
-}
-
-export function a2aLogPath(): string {
-  return join(resolveDataRoot(), "a2a-log.jsonl");
 }
 
 export function runtimeDbPath(): string {

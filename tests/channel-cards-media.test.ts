@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { inflateRawSync } from "node:zlib";
 import {
   buildFeishuInteractiveCard,
   extractMarkdownImages,
@@ -11,6 +12,7 @@ import {
 } from "../server/channels/card-renderer.ts";
 import { FeishuAdapter } from "../server/channels/feishu/index.ts";
 import { QqAdapter } from "../server/channels/qq/index.ts";
+import { buildZipBuffer, createZipBufferAsync } from "../server/zip.ts";
 
 describe("Cross-channel card rendering & Markdown image extraction", () => {
   it("builds Feishu Interactive Card 2.0 with themed header, fields, action button, and footer", () => {
@@ -212,5 +214,117 @@ describe("Cross-channel card rendering & Markdown image extraction", () => {
       await adapter.stop();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("blocks DNS rebinding / domains resolving to private or loopback IPv4/IPv6 addresses", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "paseo-img-dns-ssrf-"));
+    const fetchedUrls: string[] = [];
+    const dnsMap: Record<string, Array<{ address: string; family: number }>> = {
+      "loopback.attacker.test": [{ address: "127.0.0.1", family: 4 }],
+      "intranet.attacker.test": [{ address: "10.0.0.1", family: 4 }],
+      "v6loop.attacker.test": [{ address: "::1", family: 6 }],
+      "v4mapped.attacker.test": [{ address: "::ffff:127.0.0.1", family: 6 }],
+      "dual-evil.attacker.test": [
+        { address: "93.184.216.34", family: 4 },
+        { address: "169.254.169.254", family: 4 },
+      ],
+      "public.safe.test": [{ address: "93.184.216.34", family: 4 }],
+    };
+
+    try {
+      const { images } = extractMarkdownImages([
+        "![a](https://loopback.attacker.test/a.png)",
+        "![b](https://intranet.attacker.test/b.png)",
+        "![c](https://v6loop.attacker.test/c.png)",
+        "![d](https://v4mapped.attacker.test/d.png)",
+        "![e](https://dual-evil.attacker.test/e.png)",
+      ].join("\n"));
+
+      const blockedItems = await materializeExtractedImages(images, dir, {
+        dnsLookup: async (host) => dnsMap[host] ?? [],
+        fetchImpl: (async (url: string | URL | Request) => {
+          fetchedUrls.push(String(url));
+          return new Response(Buffer.from([0x89, 0x50, 0x4e, 0x47]), {
+            status: 200,
+            headers: { "content-type": "image/png" },
+          });
+        }) as unknown as typeof fetch,
+      });
+
+      assert.equal(fetchedUrls.length, 0, "all private/loopback DNS targets must be blocked before fetch");
+      assert.equal(blockedItems.length, 0, "blocked SSRF URLs must not leak into fallback items");
+
+      const { images: safeImages } = extractMarkdownImages("![ok](https://public.safe.test/ok.png)");
+      const okItems = await materializeExtractedImages(safeImages, dir, {
+        dnsLookup: async (host) => dnsMap[host] ?? [],
+        fetchImpl: (async (url: string | URL | Request) => {
+          fetchedUrls.push(String(url));
+          return new Response(Buffer.from([0x89, 0x50, 0x4e, 0x47]), {
+            status: 200,
+            headers: { "content-type": "image/png" },
+          });
+        }) as unknown as typeof fetch,
+      });
+      assert.deepEqual(fetchedUrls, ["https://public.safe.test/ok.png"]);
+      assert.equal(okItems.length, 1);
+      for (const item of okItems) await item.cleanup();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("renders Feishu Card 2.0 coverImageUrl and degrades non-HTTP deep links like paseo:// instead of dropping them", () => {
+    const card = buildFeishuInteractiveCard("请查看会话详情。", {
+      kind: "notice",
+      title: "会话就绪",
+      coverImageUrl: "https://cdn.example.com/cover.png",
+      actionUrl: "paseo://workspace/demo/agent/42",
+      actionLabel: "打开会话",
+    }) as {
+      body: { elements: Array<{ tag: string; content?: string; url?: string }> };
+    };
+
+    assert.ok(
+      card.body.elements.some(
+        (el) => el.tag === "markdown" && el.content?.includes("https://cdn.example.com/cover.png"),
+      ),
+      "coverImageUrl should be rendered in Feishu Card 2.0",
+    );
+    assert.equal(
+      card.body.elements.some((el) => el.tag === "button"),
+      false,
+      "non-HTTP deep link must not produce an invalid Feishu HTTP button",
+    );
+    assert.ok(
+      card.body.elements.some(
+        (el) =>
+          el.tag === "markdown"
+          && el.content?.includes("打开会话")
+          && el.content?.includes("paseo://workspace/demo/agent/42"),
+      ),
+      "paseo:// deep link should be degraded to readable text prompt instead of being dropped",
+    );
+  });
+
+  it("builds ZIP archives asynchronously via createZipBufferAsync matching sync output", async () => {
+    const mtime = new Date("2026-12-25T10:00:00.000Z");
+    const payload = Buffer.from("paseo-bot-log-line\n".repeat(500), "utf8");
+    const entries = [
+      { name: "report/summary.txt", data: payload, mtime },
+      { name: "images/shot.png", data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), mtime },
+    ];
+    const syncBuf = buildZipBuffer(entries);
+    const asyncBuf = await createZipBufferAsync(entries);
+
+    assert.equal(asyncBuf.readUInt32LE(0), 0x04034b50);
+    assert.equal(Buffer.compare(asyncBuf, syncBuf), 0, "async ZIP bytes should match sync ZIP bytes identically");
+
+    // Verify first entry uses DEFLATE and inflates back to exact payload
+    const method = asyncBuf.readUInt16LE(8);
+    const compSize = asyncBuf.readUInt32LE(18);
+    const nameLen = asyncBuf.readUInt16LE(26);
+    assert.equal(method, 8);
+    const inflated = inflateRawSync(asyncBuf.subarray(30 + nameLen, 30 + nameLen + compSize));
+    assert.equal(Buffer.compare(inflated, payload), 0);
   });
 });

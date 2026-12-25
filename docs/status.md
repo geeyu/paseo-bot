@@ -5,16 +5,16 @@
 > 三通道实机在线的活文档：通道状态、缺陷修复索引（commit 对照）、自测/验收命令、待办清单。
 > 变更后更新本文件；踩坑细节一律沉淀到 `docs/gotchas.md`，本文只放「是什么/怎么验/还欠什么」。
 
-## 1. 通道状态（本机在线状态，更新至 2026-12-18）
+## 1. 通道状态（本机在线状态，更新至 2026-12-25）
 
 | 渠道 | 连接 | 状态 | 绑定去向 | 备注 |
 | --- | --- | --- | --- | --- |
-| QQ | PaseoImQqBot | ✅ 在线 | 共同对话 agent | 官方 WS 长连接，断线 RESUME；实机收发/去重/准入/去向全通过 |
+| QQ | PaseoImQqBot | ✅ 在线 | 共同对话 agent | 官方 WS 长连接，断线 RESUME；已隔离被动回复窗口（55m/次数上限）与主动推送 |
 | Telegram | PaseoImTgBot | ✅ 在线 | 共同对话 agent（共享历史） | IPv6 黑洞修复后长轮询稳定；偶发 fetch failed 为瞬时抖动自动重试 |
-| 微信 | PaseoWeChatBot | ✅ 在线 | 共同对话 agent（共享历史） | iLink 扫码配对实机闭环；二维码本地 PNG 生成；仅私聊 |
+| 微信 | PaseoWeChatBot | ✅ 在线 | 共同对话 agent（共享历史） | iLink 扫码配对实机闭环；二维码本地 PNG 生成；含 24h `context_token` 窗口前置校验与拒收真实日志；仅私聊 |
 | 其余 9 渠道 | — | 适配器/单测齐备 | — | 实机联调待凭据，按 `docs/channel-test-matrix.md` K 清单逐渠道验收 |
 
-说明：本表只记录本机持续在线的连接。飞书（进度卡片）、Discord（线程收信）等已有社区实机验证记录，见 [acceptance-log.md](./acceptance-log.md)；其余渠道凭据到位后按矩阵 K 清单验收。
+说明：本表只记录本机持续在线的连接。飞书（进度卡片）、Discord（线程收信）等已有社区实机验证记录，见 [acceptance-log.md](./acceptance-log.md)；其余渠道凭据到位后按矩阵 K 清单验收。所有主动出站消息现统一经 SQLite `UnifiedOutbox`（退避重试/死信队列）投递，异常事件经 `OwnerAlertRouter`（跨重启冷却/防自循环）告警 Owner。
 
 会话绑定现状（`connections/<id>/state.json` 的 conversations）：QQ/TG/微信 DM 均指向共同对话 agent（target-agent）。修改去向请走 App「连接详情 → 消息去向」保存——save 时自动把跟随旧 agent 的会话绑定迁移/矫正（gotchas §5.8），无需手动清理。
 
@@ -55,6 +55,7 @@
 | 四路对抗审查回归修复（并发/安全/IM 体验/控制台契约） | 澄清提问队列自我死锁、HITL 非管理员点卡锁死且缺 5 分钟自动拒、知音楼 `---` 复读与 `broken` 卡未关、Space 修改不热生效、控制台跨站/竞态隐患 | 澄清回复改派独立队列并支持私聊直答；`CallbackServer` 消费前鉴权+真实 5 分钟自动拒；修复流式尾缀归一化/增量块误丢/8s 抖动/`/steer` 空闲/`/stop` 排队取消；Space 改动递增 `revision`、`knowledgeNamespaces` 交集收敛、`BotConsoleServer` CSRF 防护与停机竞态保护 | gotchas §5.27 / `tests/stream-relay.test.ts` / `tests/audit-regressions.test.ts` / `tests/console-server.test.ts` |
 | 公开仓隐私清理、版本兼容校验与配套 Agent Skill | 单测/文案残留私仓 ID/昵称/业务库名；manifest 版本下界过低（`>=0.16.0` vs 0.22+ API）；缺 Agent 安装指引与体检命令 | 移除私有业务工具与个人/私仓标识并加固 `check-redaction.mjs`；升级 `requirements.paseo` 为 `>=0.22.0` 并新增 `server/compat.ts` 启动/设置页/healthz 校验与 `scripts/doctor.mjs`；新增 `skills/paseo-bot/SKILL.md` 与双语 README/OVERVIEW（含渠道凭据清单） | gotchas §5.28 / `tests/compat.test.ts` / `skills/paseo-bot/SKILL.md` |
 | 架构分层演进、存储收敛与多渠道纵深加固 | 流式 DLP 跨块边界风险、生图子 Agent `full-access` 过权、微信 Markdown 原文粗糙、飞书流式 QPS 抖动、`Manager`/`CallbackServer` 过重与循环依赖、JSON/明文密钥分散、控制台缺权限锁定透出 | 补齐流式 DLP 滞留缓冲、生图目录隔离与降权、微信纯文本清洗、飞书 latest-wins 节流、全渠道 `onReady` 恢复与 OpenViking→Orama 自动降级；抽离 `media/*` 破循环、拆解 `Manager`（4 服务）与 `CallbackServer`（3 模块）、调度/Webhook 迁入 SQLite WAL、全局密钥迁入 `SecretStore`；新增共享契约 `shared/console-contract.ts` 与 `toolPolicyLocks` 透出 | gotchas §5.29 / `tests/channel-ux-evolution.test.ts` / `tests/security-evolution.test.ts` / `tests/storage-evolution.test.ts` |
+| MVRA 全链路可靠性与多渠道根治 | 群聊 `group:cid_demo` 二次脱壳误走单聊报 `50001` 与知音楼 4 级降级风暴；宿主 2s `SIGTERM` 强杀、冷启动早产写、`daemon` 漂移僵死与 `provideHostApi` 斩断在途任务；QQ 复用过期 `msgId`、微信 24h 窗口无校验与日志误报、飞书误拼 `:omt_`、群聊空 `operators` HITL Fail-Open；定时任务缺 Misfire/超时/告警且污染静态会话 | 新增 `normalizeChannelTarget`、`classifyDeliveryError`、`UnifiedOutbox`、`OwnerAlertRouter`、`interaction_tokens` SQLite 持久化与 `resolveEffectiveToolCatalog` 单一工具事实源；改 1.1s 并行停机 + `readyPromise` + 清理废弃 `replaceSchedulesRaw`/`replaceWebhooksRaw` + `daemon` 漂移自愈与 15s 平滑排空；修复知音楼/QQ/微信/飞书渠道缺陷与群聊空 `operators` Fail-Closed；补齐 Cron 15m Misfire、运行超时/崩溃收割与隔离会话 | gotchas §5.30 / `tests/outbox-alerts.test.ts` / `tests/scheduler.test.ts` / `tests/storage-evolution.test.ts` |
 
 ## 3. 自测 / 验收命令集（全部无人工可跑）
 

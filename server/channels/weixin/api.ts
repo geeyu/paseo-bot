@@ -14,6 +14,10 @@ export const WEIXIN_CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c";
 export const WEIXIN_CDN_HOST = "novac2c.cdn.weixin.qq.com";
 /** iLink text messages are capped at 1800 chars before the platform mangles them. */
 export const WEIXIN_MAX_CHUNK_CHARS = 1_800;
+/** Conservative passive/active reply window guard before WeChat's 24h hard cutoff. */
+export const WEIXIN_CONTEXT_TOKEN_MAX_AGE_MS = 23.5 * 60 * 60_000;
+export const WEIXIN_WINDOW_EXPIRED_MESSAGE =
+  "微信主动回复窗口已过期（超过 24 小时未互动），请先向微信机器人发送任意消息激活会话。";
 
 const ILINK_APP_ID = "bot";
 const ILINK_CLIENT_VERSION = String((2 << 16) | (4 << 8) | 6);

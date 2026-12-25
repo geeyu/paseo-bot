@@ -24,6 +24,12 @@ export interface PrepareOptions {
   extraLabels?: Record<string, string>;
   persistConversation?: boolean;
   openVikingApiKey?: string;
+  hasMediaPublisher?: boolean;
+}
+
+export interface RouterOptions {
+  log?: (level: "info" | "warn" | "error", message: string) => void;
+  hasMediaPublisher?: boolean | (() => boolean);
 }
 
 /** Resolve effective routing target: explicit conversation binding > bot default Space target. */
@@ -40,13 +46,22 @@ export function resolveTarget(
 export class Router {
   private readonly daemon: () => Promise<PaseoApi>;
   private readonly log: (level: "info" | "warn" | "error", message: string) => void;
+  private readonly hasMediaPublisherOption?: boolean | (() => boolean);
+  private readonly prepareInFlight = new Map<string, Promise<PrepareResult>>();
 
   constructor(
     daemon: () => Promise<PaseoApi>,
-    log?: (level: "info" | "warn" | "error", message: string) => void,
+    logOrOptions?: ((level: "info" | "warn" | "error", message: string) => void) | RouterOptions,
+    options?: RouterOptions,
   ) {
     this.daemon = daemon;
-    this.log = log ?? (() => {});
+    if (typeof logOrOptions === "function") {
+      this.log = logOrOptions;
+      this.hasMediaPublisherOption = options?.hasMediaPublisher;
+    } else {
+      this.log = logOrOptions?.log ?? options?.log ?? (() => {});
+      this.hasMediaPublisherOption = logOrOptions?.hasMediaPublisher ?? options?.hasMediaPublisher;
+    }
   }
 
   private api(): Promise<PaseoApi> {
@@ -65,13 +80,17 @@ export class Router {
   ): Promise<{ workspace: ReturnType<PaseoApi["workspaces"]["ref"]>; spacePath: string }> {
     const resolvedPath = resolve(target.path);
     const bot = resolveBotConfig(config.bot);
-    await ensureSpaceScaffold(resolvedPath, {
-      name: config.name,
-      role: bot.identity.role,
-      description: bot.identity.description,
-      skills: bot.identity.skills,
-      greeting: bot.identity.greeting,
-    });
+    await ensureSpaceScaffold(
+      resolvedPath,
+      {
+        name: config.name,
+        role: bot.identity.role,
+        description: bot.identity.description,
+        skills: bot.identity.skills,
+        greeting: bot.identity.greeting,
+      },
+      bot,
+    );
 
     const normalized = resolvedPath.replace(/\/+$/, "");
     // Reuse an existing non-archived Paseo workspace pointing to the same directory instead of spawning duplicates.
@@ -180,6 +199,26 @@ export class Router {
     title: string,
     options?: PrepareOptions,
   ): Promise<PrepareResult> {
+    const flightKey = `${config.id}\0${conversationKey}`;
+    const inFlight = this.prepareInFlight.get(flightKey);
+    if (inFlight) return inFlight;
+
+    const pending = this.prepareOnce(config, state, conversationKey, title, options).finally(() => {
+      if (this.prepareInFlight.get(flightKey) === pending) {
+        this.prepareInFlight.delete(flightKey);
+      }
+    });
+    this.prepareInFlight.set(flightKey, pending);
+    return pending;
+  }
+
+  private async prepareOnce(
+    config: Connection,
+    state: StateStore,
+    conversationKey: string,
+    title: string,
+    options?: PrepareOptions,
+  ): Promise<PrepareResult> {
     const api = await this.api();
     const target = this.targetFor(config, conversationKey);
     if (!target) {
@@ -276,21 +315,32 @@ export class Router {
     const effectiveSpacePath = explicitSpace ? resolve(explicitSpace) : inferredSpacePath;
     const botCfg = resolveBotConfig(config.bot);
     if (effectiveSpacePath) {
-      await ensureSpaceScaffold(effectiveSpacePath, {
-        name: config.name,
-        role: botCfg.identity.role,
-        description: botCfg.identity.description,
-        skills: botCfg.identity.skills,
-        greeting: botCfg.identity.greeting,
-      }).catch(() => {});
+      await ensureSpaceScaffold(
+        effectiveSpacePath,
+        {
+          name: config.name,
+          role: botCfg.identity.role,
+          description: botCfg.identity.description,
+          skills: botCfg.identity.skills,
+          greeting: botCfg.identity.greeting,
+        },
+        botCfg,
+      ).catch(() => {});
     }
 
     const profile = target.profile;
+    const hasMediaPublisher =
+      options?.hasMediaPublisher !== undefined
+        ? options.hasMediaPublisher
+        : typeof this.hasMediaPublisherOption === "function"
+          ? Boolean(this.hasMediaPublisherOption())
+          : Boolean(this.hasMediaPublisherOption ?? false);
     const composedSystemPrompt = await buildSessionMemoryContext(effectiveSpacePath, config.bot, {
       botId: config.id,
       botName: config.name,
       channel: config.channel,
       baseSystemPrompt: profile.systemPrompt,
+      hasMediaPublisher,
       ...(options?.openVikingApiKey ? { openVikingApiKey: options.openVikingApiKey } : {}),
     }).catch(() => profile.systemPrompt);
 
@@ -318,8 +368,8 @@ export class Router {
       snap: { agent: { archivedAt?: string | null; status?: string | null } } | null | undefined,
     ) => Boolean(snap && !snap.agent.archivedAt && snap.agent.status !== "closed");
 
-    // Scope idempotencyKey to workspace + effective config fingerprint so switching Space/model/SOUL
-    // never collides with an earlier agent request (`agent_request_key_conflict`).
+    // Scope idempotencyKey to stable config fields only (excluding dynamic daily logs
+    // injected by buildSessionMemoryContext) so daily log rotation never spawns orphan agents.
     const configFingerprint = createHash("sha256")
       .update(
         JSON.stringify({
@@ -327,7 +377,8 @@ export class Router {
           provider: profile.provider,
           modeId: profile.modeId ?? "",
           thinkingOptionId: profile.thinkingOptionId ?? "",
-          systemPrompt: composedSystemPrompt,
+          systemPrompt: profile.systemPrompt ?? "",
+          revision: config.revision,
           background: Boolean(options?.background),
         }),
       )
@@ -335,8 +386,16 @@ export class Router {
       .slice(0, 10);
 
     const isKeyConflict = (err: unknown): boolean => {
+      if (
+        err &&
+        typeof err === "object" &&
+        "code" in err &&
+        (err as { code?: unknown }).code === "agent_request_key_conflict"
+      ) {
+        return true;
+      }
       const msg = err instanceof Error ? err.message : String(err);
-      return msg.includes("agent_request_key_conflict") || msg.includes("idempotency");
+      return msg.includes("agent_request_key_conflict");
     };
 
     const createWithConflictFallback = async (baseKey: string) => {

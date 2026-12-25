@@ -25,6 +25,7 @@ import type { RawRecord, WeixinHttp, WeixinHttpOptions } from "../../server/chan
 import type { PairingStatus } from "../../server/channels/types.ts";
 import type { WeixinConnection, WeixinDeps } from "../../server/channels/weixin/index.ts";
 import { createAdapter, createPairingSession, definition } from "../../server/channels/weixin/index.ts";
+import { WeixinState } from "../../server/channels/weixin/state.ts";
 import type { AdapterContext } from "../../server/channels/types.ts";
 import { splitChunks } from "../../server/format/chunks.ts";
 
@@ -542,7 +543,7 @@ describe("weixin adapter", () => {
     const clientIds = sends.map((call) => sendBody(call).client_id);
     assert.deepEqual(clientIds, [...new Set(clientIds)]);
     const chunkTexts: string[] = [];
-    for (const [index, call] of sends.entries()) {
+    for (const call of sends) {
       const body = sendBody(call);
       assert.equal(body.to_user_id, "user-1");
       assert.equal(body.from_user_id, "");
@@ -553,12 +554,13 @@ describe("weixin adapter", () => {
       const items = body.item_list as RawRecord[]; // fixture: single iLink item
       assert.equal(items[0]!.type, 1);
       const chunk = (items[0]!.text_item as RawRecord).text as string; // fixture text
-      assert.equal(chunk, expected[index]);
       assert.ok(chunk.length <= WEIXIN_MAX_CHUNK_CHARS);
       chunkTexts.push(chunk);
     }
-    // The fence block survives intact in one chunk.
-    assert.ok(chunkTexts.some((chunk) => chunk.includes("```js\n") && chunk.endsWith("```")));
+    // Fence-aware chunking keeps prose & code separated, while standalone fence delimiter lines are stripped.
+    assert.equal(chunkTexts[0], prose);
+    assert.equal(chunkTexts[1], code);
+    assert.ok(chunkTexts.every((chunk) => !chunk.includes("```")));
     await adapter.stop();
   });
 
@@ -605,6 +607,15 @@ describe("weixin adapter", () => {
     await assert.rejects(
       adapter.sendText({ chatId: "user-1", text: "你好" }),
       (error: Error) => error instanceof UserFacingError && /微信服务拒绝了回复消息/.test(error.message),
+    );
+    assert.equal(
+      env.logs.some((line) => line.includes("sendmessage ok")),
+      false,
+      "被微信拒收时绝不能打印 sendmessage ok 日志",
+    );
+    assert.ok(
+      env.logs.some((line) => line.startsWith("warn:") && line.includes("sendmessage rejected")),
+      "被微信拒收时应打印 warn 拒收日志",
     );
     await adapter.stop();
   });
@@ -722,7 +733,7 @@ describe("weixin adapter", () => {
     assert.equal(calls.length, 0);
   });
 
-  it("start：瞬时错误按 [1,3,5,10,30]s 退避重试", async (t) => {
+  it("start：瞬时错误按 Full Jitter 阶梯退避重试并在超过上限后失败", async (t) => {
     const env = await makeEnv();
     t.after(() => rm(env.dir, { recursive: true, force: true }));
     let starts = 0;
@@ -737,15 +748,38 @@ describe("weixin adapter", () => {
       return {};
     }));
     const adapter = createAdapter(env.ctx, adapterDeps(http, {
+      random: () => 0.5,
       sleep: async (ms) => {
         sleeps.push(ms);
       },
     }));
     await adapter.start();
     t.after(() => adapter.stop().catch(() => {}));
-    assert.deepEqual(sleeps, [1_000, 3_000]);
+    assert.deepEqual(sleeps, [500, 1_500]);
     assert.equal(env.errors.length, 2);
     await adapter.stop();
+
+    // 连续 429/500 超过最大重试上限（5 次）后退出，不再永久挂死 start()
+    const envExhausted = await makeEnv();
+    t.after(() => rm(envExhausted.dir, { recursive: true, force: true }));
+    let exhaustedCalls = 0;
+    const exhaustedSleeps: number[] = [];
+    const exhaustedHttp = recorder(weixinHandler((call) => {
+      if (call.path === "ilink/bot/msg/notifystart") {
+        exhaustedCalls += 1;
+        throw new WeixinApiError("http-error", "微信服务请求失败（HTTP 429）。", { status: 429 });
+      }
+      return {};
+    })).http;
+    const failingAdapter = createAdapter(envExhausted.ctx, adapterDeps(exhaustedHttp, {
+      random: () => 0.5,
+      sleep: async (ms) => {
+        exhaustedSleeps.push(ms);
+      },
+    }));
+    await assert.rejects(() => failingAdapter.start(), UserFacingError);
+    assert.equal(exhaustedCalls, 6); // 1 initial + 5 retries
+    assert.equal(exhaustedSleeps.length, 5);
   });
 
   it("start：凭据失效（ret -14）抛出 UserFacingError 且 onError 收到", async (t) => {
@@ -774,6 +808,7 @@ describe("weixin adapter", () => {
       updatesResponse([textMessage()], "BUF-9"),
     ])));
     const adapter = createAdapter(env.ctx, adapterDeps(http, {
+      random: () => 0.5,
       sleep: async (ms) => {
         sleeps.push(ms);
       },
@@ -782,9 +817,141 @@ describe("weixin adapter", () => {
     t.after(() => adapter.stop().catch(() => {}));
     await waitFor(() => env.messages.length === 1);
     await waitFor(async () => (await readStateDoc(env.dataDir)).getUpdatesBuf === "BUF-9");
-    assert.deepEqual(sleeps, [1_000]);
+    assert.deepEqual(sleeps, [500]);
     assert.equal(env.errors.length, 1);
     await adapter.stop();
+  });
+
+  it("监控循环：连续不可恢复协议拒收触发熔断并停止轮询", async (t) => {
+    const env = await makeEnv();
+    t.after(() => rm(env.dir, { recursive: true, force: true }));
+    const { calls, http } = recorder(weixinHandler((call) => {
+      if (call.path === "ilink/bot/getupdates") return { ret: -99 };
+      return {};
+    }));
+    const adapter = createAdapter(env.ctx, adapterDeps(http, {
+      sleep: async () => {},
+    }));
+    await adapter.start();
+    t.after(() => adapter.stop().catch(() => {}));
+    await waitFor(() => env.errors.some((e) => e instanceof UserFacingError && /已熔断停止轮询/.test(e.message)));
+    const polls = calls.filter((c) => c.path === "ilink/bot/getupdates").length;
+    assert.equal(polls, 5);
+    await adapter.stop();
+  });
+
+  it("context_token 超过 23.5 小时前置拦截 sendText 与 sendMedia，缺失时按需拦截", async (t) => {
+    const env = await makeEnv();
+    t.after(() => rm(env.dir, { recursive: true, force: true }));
+    let clock = 1_750_000_000_000;
+    const { calls, http } = recorder(weixinHandler(updatesScript([
+      updatesResponse([textMessage({ from_user_id: "user_demo_1@im.wechat", context_token: "ctx_demo_1" })]),
+    ])));
+    const adapter = createAdapter(env.ctx, adapterDeps(http, {
+      now: () => clock,
+      requireContextToken: true,
+    }));
+    await adapter.start();
+    t.after(() => adapter.stop().catch(() => {}));
+    await waitFor(() => env.messages.length === 1);
+
+    // 23 小时内正常发送
+    clock += 23 * 60 * 60_000;
+    await adapter.sendText({ chatId: "user_demo_1@im.wechat", text: "窗口内回复" });
+    assert.equal(calls.filter((c) => c.path === "ilink/bot/sendmessage").length, 1);
+
+    // 超过 23.5 小时：sendText 与 sendMedia 必须前置抛出 WeixinApiError("window-expired") 且不发任何请求
+    clock += 31 * 60_000;
+    const sendsBefore = calls.filter((c) => c.path === "ilink/bot/sendmessage").length;
+    await assert.rejects(
+      adapter.sendText({ chatId: "user_demo_1@im.wechat", text: "超时推送" }),
+      (error: unknown) =>
+        error instanceof WeixinApiError
+        && error.code === "window-expired"
+        && /24 小时/.test(error.message),
+    );
+    const dummyPath = join(env.dir, "expired.bin");
+    await writeFile(dummyPath, Buffer.from("demo"));
+    await assert.rejects(
+      adapter.sendMedia({ chatId: "user_demo_1@im.wechat", kind: "file", path: dummyPath }),
+      (error: unknown) =>
+        error instanceof WeixinApiError
+        && error.code === "window-expired"
+        && /24 小时/.test(error.message),
+    );
+    // 未激活会话（缺失 context_token）也前置拦截
+    await assert.rejects(
+      adapter.sendText({ chatId: "user_demo_unseen@im.wechat", text: "无会话推送" }),
+      (error: unknown) => error instanceof WeixinApiError && error.code === "window-expired",
+    );
+    assert.equal(calls.filter((c) => c.path === "ilink/bot/sendmessage").length, sendsBefore);
+    assert.equal(calls.filter((c) => c.path === "ilink/bot/getuploadurl").length, 0);
+
+    // WeixinState 方法边界校验
+    const state = new WeixinState(join(env.dataDir, "weixin-state.json"));
+    await state.load();
+    const entry = state.contextTokenEntry("user_demo_1@im.wechat");
+    assert.ok(entry);
+    assert.equal(entry.token, "ctx_demo_1");
+    assert.equal(state.isContextTokenExpired("user_demo_1@im.wechat", entry.receivedAt + 23 * 60 * 60_000), false);
+    assert.equal(state.isContextTokenExpired("user_demo_1@im.wechat", entry.receivedAt + 23.5 * 60 * 60_000 + 1), true);
+    assert.equal(state.isContextTokenExpired("user_demo_unseen@im.wechat", clock), true);
+    await adapter.stop();
+  });
+
+  it("sendText：剥除纯文本分片中的代码围栏行同时保留代码缩进与内容", async (t) => {
+    const env = await makeEnv();
+    t.after(() => rm(env.dir, { recursive: true, force: true }));
+    const { calls, http } = recorder(weixinHandler(updatesScript([])));
+    const adapter = createAdapter(env.ctx, adapterDeps(http));
+    await adapter.start();
+    t.after(() => adapter.stop().catch(() => {}));
+    await adapter.sendText({
+      chatId: "user_demo_1@im.wechat",
+      text: [
+        "示例：",
+        "",
+        "```ts",
+        "  const count = 2 * 3;",
+        "  // # keep comment",
+        "```",
+        "",
+        "~~~python",
+        "print('ok')",
+        "~~~",
+      ].join("\n"),
+    });
+    const sends = calls.filter((c) => c.path === "ilink/bot/sendmessage");
+    assert.equal(sends.length, 1);
+    const items = sendBody(sends[0]!).item_list as RawRecord[];
+    const sentText = (items[0]!.text_item as RawRecord).text as string;
+    assert.equal(sentText.includes("```"), false);
+    assert.equal(sentText.includes("~~~"), false);
+    assert.ok(sentText.includes("  const count = 2 * 3;"));
+    assert.ok(sentText.includes("  // # keep comment"));
+    assert.ok(sentText.includes("print('ok')"));
+    await adapter.stop();
+  });
+
+  it("stop：并行执行取消输入状态与 notifystop 并在 800ms 硬超时内完成（< 1000ms）", async (t) => {
+    const env = await makeEnv();
+    t.after(() => rm(env.dir, { recursive: true, force: true }));
+    const { http } = recorder(weixinHandler((call) => {
+      if (call.path === "ilink/bot/getupdates") return hang(call.init);
+      if (call.path === "ilink/bot/getconfig") return { typing_ticket: "TICKET-STOP" };
+      if (call.path === "ilink/bot/sendtyping" && (call.body as RawRecord).status === 2) {
+        return hang(call.init);
+      }
+      if (call.path === "ilink/bot/msg/notifystop") return hang(call.init);
+      return {};
+    }));
+    const adapter = createAdapter(env.ctx, adapterDeps(http, { typingKeepaliveMs: 60_000 }));
+    await adapter.start();
+    await adapter.sendTyping("user_demo_1@im.wechat");
+    const t0 = Date.now();
+    await adapter.stop();
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 1_000, `stop() 应在 1000ms 内完成，实际耗时 ${elapsed}ms`);
   });
 
   it("监控循环：凭据失效（ret -14）终止且不再轮询", async (t) => {

@@ -26,6 +26,7 @@ const MAX_SINGLE_TITLE_CHARS = 20;
 const MAX_MARKDOWN_CHARS = 4_800;
 const MAX_LAST_MSG_CHARS = 100;
 const MAX_FIELDS = 6;
+const MAX_WEBVIEW_URL_CHARS = 1_800;
 
 const CARD_ACCENT_HEX: Record<OutboundCardKind, string> = {
   reminder: "1677ff",
@@ -53,12 +54,23 @@ export function toYachWebviewUrl(
 ): string {
   const trimmed = targetUrl.trim();
   if (!trimmed) return "";
-  if (/^yach:\/\//i.test(trimmed)) return trimmed;
+  if (/^yach:\/\//i.test(trimmed)) {
+    if (options?.pcSlide && !/[?&]pc_slide=/i.test(trimmed)) {
+      const sep = trimmed.includes("?") ? "&" : "?";
+      return `${trimmed}${sep}pc_slide=true`;
+    }
+    return trimmed;
+  }
   const encoded = encodeURIComponent(trimmed);
   const isHttp = /^https?:\/\//i.test(trimmed);
   let url = `yach://yach.zhiyinlou.com/session/webview?url=${encoded}`;
   if (isHttp && options?.pcSlide) url += "&pc_slide=true";
-  if (isHttp && options?.browserUrl) url += `&browser_url=${encoded}`;
+  if (isHttp && options?.browserUrl) {
+    const browserParam = `&browser_url=${encoded}`;
+    if (url.length + browserParam.length <= MAX_WEBVIEW_URL_CHARS) {
+      url += browserParam;
+    }
+  }
   return url;
 }
 
@@ -70,10 +82,14 @@ export function buildPaseoAgentUrl(serverId: string | null | undefined, agentId?
   return agent ? `paseo://h/${host}/agent/${agent}` : `paseo://h/${host}`;
 }
 
-function clampText(value: string, maxChars: number): string {
+/** 按 Unicode 码点安全截断文本，杜绝劈裂 4 字节 Emoji 代理对导致 OAPI JSON 拒收。 */
+export function clampText(value: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
   const normalized = value.trim();
-  if (normalized.length <= maxChars) return normalized;
-  return `${normalized.slice(0, Math.max(1, maxChars - 1))}…`;
+  const codePoints = Array.from(normalized);
+  if (codePoints.length <= maxChars) return normalized;
+  if (maxChars === 1) return "…";
+  return `${codePoints.slice(0, maxChars - 1).join("")}…`;
 }
 
 function plainPreview(markdown: string, maxChars: number): string {
@@ -333,9 +349,7 @@ export function buildYachLinkPayload(text: string, card: OutboundCard): YachLink
     ? card.coverImageUrl.trim()
     : "";
   const rawUrl = card.actionUrl?.trim() || "";
-  const messageUrl = /^https?:\/\//i.test(rawUrl)
-    ? rawUrl
-    : toYachWebviewUrl(rawUrl);
+  const messageUrl = rawUrl ? toYachWebviewUrl(rawUrl, { pcSlide: true }) : "";
 
   return {
     msgtype: "link",

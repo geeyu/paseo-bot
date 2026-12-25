@@ -489,3 +489,35 @@ PASEO_HOME=$T paseo daemon stop --home $T
    - 新增纯共享契约 `shared/console-contract.ts`；`BotConsoleServer` 在 `GET/PUT /api/bots/:id/capabilities` 透出 `toolPolicyLocks`（含锁定开关与知识库前缀上限）。
 
 **验证**：新增 `tests/channel-ux-evolution.test.ts`、`tests/security-evolution.test.ts`、`tests/storage-evolution.test.ts` 共 25+ 项回归测试；`npm run check:all`（含脱敏守卫、运行时边界检查与文档守卫）全绿并完成插件重载实测。
+
+## 5.30 MVRA（最小必要可靠架构）全链路根治：寻址脱壳、停机强杀、渠道边界与调度告警闭环
+
+**现象**：线上实机运行与深层链路审计暴露出四组系统性可靠性隐患：
+1. **群聊 `group:<id>` 二次脱壳与知音楼 4 级无效降级风暴**：群聊目标（如 `group:cid_demo`）经过多处非幂等前缀裁剪后被剥成裸 ID 误走单聊接口，触发知音楼 `code=50001`；同时旧出站链路在任意报错后盲目沿 `action_card → sscard → markdown → text` 连环重试，将鉴权/目标无效/网络错误放大为 4 级无效降级风暴，且 `access_token` 提前失效无自动强刷、COS/外链失败后永久锁死。
+2. **宿主 2s `SIGTERM` 强杀、冷启动早产写与连接漂移斩断**：宿主重载插件仅给约 2s 优雅退出窗口，旧 `Manager.stop()` 串行关闭 HTTP 服务、多渠道适配器与持久化写链，超时即被强杀并丢 SQLite WAL checkpoint；冷启动阶段 RPC/Hook 早于 `start()` 完成落盘并曾保留整表 `DELETE + INSERT` 覆写方法，存在空内存反写清空表的风险；本地 Paseo daemon 重启更换 PID/socket 后 `daemon.ts` 持有旧客户端僵死；`provideHostApi` 切换宿主 API 时立刻关闭旧 `daemonConnection`，直接斩断在途任务。
+3. **多渠道静默故障与群聊 HITL Fail-Open**：QQ 定时主动推送沿用过期被动 `msgId`（超过 55 分钟被动回复窗口或次数上限）导致送达失败；微信 `context_token` 超过 24 小时被动窗口无前置校验，且 iLink 拒收时日志误报 `sendmessage ok` 掩盖丢消息；飞书线程选择器将 `:omt_<threadId>` 拼入 `chatId` 并在缺 `replyToId` 时误传线程回复参数；跨渠道（知音楼/飞书/QQ/微信）群聊在 `policy.operators` 为空时高危审批出现 Fail-Open 误放行。
+4. **定时任务不可靠与故障静默**：Cron 任务在进程短时重启窗口缺 Misfire 补发；定时执行无硬超时约束，崩溃残留 `running` 记录无人收割；`agent_prompt` 复用静态会话导致上下文持续污染；任务失败、推送入死信或进程未捕获异常均无主动 Owner 告警通道，交互卡片按钮与生图 Studio 会话存内存，重载即失效。
+
+**根因**：寻址归一化、送达错误语义、出站重试与 Owner 告警散落在各渠道适配器与调用方，缺少统一的协议不变量与 SQLite 持久状态机；同时生命周期编排未以宿主 2s 退出线为硬预算，内置工具裁剪规则也在运行时注入、Space 文档与控制台之间存在多处派生副本。
+
+**修复**：
+1. **统一寻址归一化与五类送达错误分层（`server/channels/errors.ts`、`server/channels/yach/*`）**：
+   - 新增幂等 `normalizeChannelTarget(channel, raw)`（严格满足 `f(f(x)) === f(x)`）与 `isGroupTarget()`：知音楼稳定保持 `group:cid_demo` / `user:uid_demo`（杜绝二次脱壳报 `code=50001`），QQ 保持 `group:cid_demo` / `c2c:openid_demo`，飞书剥离外层前缀与 `:omt_<threadId>` 话题后缀，拒绝 `playground:*` 与空残缺前缀。
+   - 新增 `classifyDeliveryError()` 将所有渠道报错归纳为 `AUTH_REFRESHABLE` / `FORMAT_UNSUPPORTED` / `TRANSIENT` / `AMBIGUOUS` / `PERMANENT` 五类：知音楼仅在 `FORMAT_UNSUPPORTED` 时允许卡片降级，其余错误立刻短路终止 4 级降级风暴；`YachApiClient.#withTokenRetry` 对 `AUTH_REFRESHABLE` 自动强刷 `access_token` 并原地重试一次；COS `170012` 与外链禁令改为 30 分钟 TTL 熔断（不再永久锁死）；群聊 `updateCard` 降级发送简洁状态文本回执，避免审批结果无反馈。
+2. **宿主 2s 停机预算、冷启动门控、防漂移连接与彻底清除整表覆写（`index.server.ts`、`server/manager.ts`、`server/daemon.ts`、`server/runtime-db.ts`）**：
+   - `Manager.stop()` 改为先立停定时器与入口，再以 **350ms 在途 Outbox 优雅排空 + 950ms 并行停机预算**同时关闭 Console/Callback HTTP 服务、配对会话、全部活跃通道与 daemon 连接，继而以 **180ms 预算**排空调度写链并执行 `runtimeDb.checkpointAndClose()`；同时针对 vendored `tal-msg-sdk` 内部 `SimpleCache.init()` 丢弃定时器句柄（`this.timer = setInterval(...), this.timer = null`）及异步 `RemoteLog`/`MessageManager`/WebSocket 泄漏导致的事件循环挂死，在 `server/channels/yach/index.ts` 采用模块级沙箱注入局部 `setInterval`/`setTimeout` 与透明 `Proxy(WebSocket)`（零全局污染、零修改 vendor 包），将全通道在线稳态下的插件重载总停机耗时从 `2035ms`（触发宿主 2s `SIGTERM` 强杀）降至 **`440ms`（0 次强杀、SQLite WAL checkpoint 归零）**。
+   - 新增 `Manager.readyPromise`，所有 RPC 与 `agent.open.before` Hook 必须等待启动装载完成才放行；彻底删除 `RuntimeDb` 中废弃的整表 `DELETE + INSERT` 方法 `replaceSchedulesRaw` / `replaceWebhooksRaw`，调度与 Webhook 全量收敛为事务行级 `upsert*Raw` / `delete*Raw` / `delete*ForConnection`；`CallbackServer` 未手工配置密钥时首次自动生成并持久化 HMAC Secret 至 `SecretStore`，保障 SQLite `interaction_tokens` 跨重载验签存活。
+   - `server/daemon.ts` 新增 `readDaemonLock()` 与 `DaemonConnection.isStale()`，检测 PID/endpoint 漂移后自动重建连接；`Manager.provideHostApi()` 改为 **15s 平滑排空**旧本地连接而非立刻强关，保护在途任务；`index.server.ts` 仅挂载非侵入式 `uncaughtExceptionMonitor`（不改变宿主进程 `unhandledRejection` 语义）主动日志并通知宿主。
+3. **多渠道边界修复与群聊 HITL Fail-Closed（`server/channels/qq/index.ts`、`server/channels/weixin/*`、`server/channels/feishu/index.ts`、`server/bridge.ts`）**：
+   - QQ 拆分持久地址 `PeerAddress` 与被动回复上下文 `PassiveReplyContext`（55 分钟窗口 + C2C 4 次 / 群聊 5 次上限），超窗/超次或主动推送自动剥离过期 `msgId` 改走纯主动推送。
+   - 微信新增 `WeixinState.isContextTokenExpired()` 24 小时窗口前置校验（过期直接抛 `WeixinApiError("window-expired")`，明确提示用户发消息激活）；`sendTextChunk` 仅在 iLink 返回成功时记录 `sendmessage ok`，拒收时输出 `sendmessage rejected` 告警；停机通知收紧至 800ms 预算。
+   - 飞书仅在同时存在 `replyToId` 与 `threadId` 时才传 `replyInThread: true`，且入口/出站通过 `normalizeChannelTarget` 彻底清除误拼 `:omt_` 后缀。
+   - 跨渠道群聊与私聊审批（卡片按钮与文本 `允许#CODE`）统一落实 **Fail-Closed 与同口径 `operators` 白名单**：群聊 `policy.operators` 为空时一律拒绝放行高危操作；私聊配置了 `operators` 时卡片按钮同样强制校验管理员身份；`resolveOwnerDmTarget` 严禁向 `directMessages: "everyone"` 且无归属的外部最近 DM 泄露告警或死信正文；`card-renderer.ts` 补齐远端图片流式字节上限（防 OOM）、TCP `lookup` 钉死已校验公网 IP（防 DNS Rebinding TOCTOU）与全量 IPv6 保留段拦截；`BotConsoleServer` 升级 CSRF 防护拦截同主机跨端口 `same-site`、异源 `Origin` 与非 JSON 请求体。
+4. **持久 Outbox、Owner 告警路由、交互令牌持久化、可靠调度与单一工具事实源（`server/outbox.ts`、`server/alerts.ts`、`server/callback-server.ts`、`server/scheduler.ts`、`server/tool-policy.ts`）**：
+   - 新增 `UnifiedOutbox`（SQLite `outbound_queue` 表）：主动消息先落库再发送，按 `dedupeKey` 去重；`TRANSIENT` 走 Full-Jitter 指数退避重试（5s → 30s → 2m → 10m）；`AMBIGUOUS` 标为 `uncertain` 严禁自动重发防重复骚扰；`PERMANENT`/耗尽/过期入 `dead_letter` 并支持 Bot Console 重放、转发与丢弃。
+   - 新增 `OwnerAlertRouter`（SQLite `alert_incidents` 表）：跨重启 15 分钟冷却去重（恢复后复发 `reopened` 自动重置冷却立即重推）、按规范化 `chatId` 排除故障通道防告警自循环、支持静默时段（`critical` 可穿透）、IM 健康通道与 Paseo 宿主通知并行投递，无健康通道时标 `pending_notify` 待恢复后自动冲刷并按 `deadLetterId` 与剩余死信数精准自动消警。
+   - 新增 SQLite `interaction_tokens` 表，`CallbackServer` 将交互按钮组与 Studio 会话持久化落库，跨重载不丢失。
+   - `Scheduler` 升级：新增 Cron 15 分钟 Misfire 合并补发（仅启动 `load()` 触发，`upsert()` 编辑不误触发；`slot_key` 唯一索引防重）、一次性 `once` 任务在完成或永久错误（`PERMANENT`）后自动停用防僵尸（瞬态失败仍保留重试并在 5 次后自动熔断）、启动收割崩溃残留 `running` 记录并回写失败状态告警、心跳（2m）与 `agent_prompt`（5m）硬超时、`agent_prompt` 改用隔离临时会话并自动归档防静态会话污染、代码事实 `sentCardSessions` 防发卡二次推送、执行失败直连 `OwnerAlertRouter` 通知 Owner。
+   - `server/tool-policy.ts` + `server/memory.ts` 新增单一工具事实源 `resolveEffectiveToolCatalog()` 与 `resolveSessionToolAvailability()`，统一驱动运行时工具注入、Space `TOOLS.md` / `SOUL.md` 渲染与控制台锁定态展示；`Manager` 复用实例级 `Router` 避免绕过 `prepareInFlight` singleflight，并将 `idempotencyKey` 指纹剥离每日动态日志以防跨天误建孤儿 Agent；新增 `scripts/check-dead-security.mjs` 静态守卫并接入 `npm run check:all`。
+
+**验证**：新增 `tests/e2e-contracts.test.ts`（9 项真实 HTTP + SQLite + Manager 端到端闭环）、`tests/contracts-tool-prompt.test.ts`（192 组合工具/提示词矩阵 + 5 渠道寻址幂等）、`tests/channels/card-renderer.test.ts` 与 `tests/outbox-alerts.test.ts`，并扩展全套渠道/调度/存储/控制台单测；`npm run check:all`（342 项测试、双侧类型检查、脱敏守卫、运行时边界、文档一致性与 5 模块 27 函数死安全静态守卫）及 `npm-shrinkwrap.json` 校验全绿，全通道在线稳态真机重载实测停机耗时 440ms（0 SIGTERM、WAL 归零）、全部机器人与内置控制台均 `healthy`。

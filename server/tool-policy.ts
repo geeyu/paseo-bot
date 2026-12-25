@@ -3,12 +3,12 @@
  *
  * Replaces prompt-only rules with hard code-level validation for:
  *   - Per-bot capability scoping (standard / ops_triage_readonly / personal_admin / custom)
- *   - Read-only SQL lexical gate
+ *   - Single-source-of-truth effective built-in tool catalog (`resolveEffectiveToolCatalog`)
  *   - Report slug & single-file HTML hygiene validation (no admin/login backlink exposure)
  *   - HITL permission risk classification (low / medium / high)
  */
 import type { AgentToolDefinition } from "@getpaseo/plugin/server";
-import type { BotConfig, BotToolPolicyConfig } from "../shared/config.ts";
+import type { BotConfig, BotToolPolicyConfig, SpaceCapabilitiesConfig } from "../shared/config.ts";
 import { resolveBotConfig } from "../shared/config.ts";
 
 export interface EffectiveToolPolicy {
@@ -108,105 +108,264 @@ export function filterToolsByPolicy(
   });
 }
 
-// ── Deterministic Read-Only SQL Gate ────────────────────────────────────────
+// ── Single Source of Truth: Effective Built-in Tool Catalog ─────────────────
 
-const FORBIDDEN_SQL_KEYWORDS_RE =
-  /\b(INSERT|UPDATE|DELETE|REPLACE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|RENAME|CALL|EXEC|EXECUTE|SET|LOCK|UNLOCK|LOAD_FILE|INTO\s+OUTFILE|INTO\s+DUMPFILE|HANDLER|PREPARE|DEALLOCATE)\b/i;
+export type BuiltinToolGroupId =
+  | "memory"
+  | "scheduler"
+  | "a2a"
+  | "report"
+  | "media"
+  | "imageGen"
+  | "card"
+  | "knowledge"
+  | "paseoAdmin";
 
-const ALLOWED_SQL_START_RE = /^(SELECT|SHOW|DESCRIBE|DESC|EXPLAIN|WITH)\b/i;
-
-/**
- * Single-pass left-to-right lexical scanner replacing string literals and comments
- * cleanly so comment tokens inside quotes (`'--'`, `'#'`, `'/*'`) cannot swallow
- * subsequent SQL statements or clauses.
- */
-function stripSqlCommentsAndLiterals(sql: string): string {
-  let out = "";
-  let i = 0;
-  const n = sql.length;
-  while (i < n) {
-    const ch = sql[i]!;
-    const next = sql[i + 1];
-    // Single-quoted or double-quoted string literal (handles \' and doubled quotes)
-    if (ch === "'" || ch === '"') {
-      const quote = ch;
-      out += quote === "'" ? "''" : '""';
-      i += 1;
-      while (i < n) {
-        if (sql[i] === "\\") {
-          i += 2;
-          continue;
-        }
-        if (sql[i] === quote) {
-          if (sql[i + 1] === quote) {
-            i += 2;
-            continue;
-          }
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
-      continue;
-    }
-    // Backtick-quoted identifier
-    if (ch === "`") {
-      let ident = "`";
-      i += 1;
-      while (i < n) {
-        ident += sql[i]!;
-        if (sql[i] === "`") {
-          if (sql[i + 1] === "`") {
-            ident += "`";
-            i += 2;
-            continue;
-          }
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
-      out += ident;
-      continue;
-    }
-    // Block comment /* ... */
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i < n && !(sql[i] === "*" && sql[i + 1] === "/")) i += 1;
-      i += 2;
-      out += " ";
-      continue;
-    }
-    // Line comments: -- ... or # ...
-    if ((ch === "-" && next === "-") || ch === "#") {
-      while (i < n && sql[i] !== "\n") i += 1;
-      out += " ";
-      continue;
-    }
-    out += ch;
-    i += 1;
-  }
-  return out;
+export interface EffectiveToolGroup {
+  id: BuiltinToolGroupId;
+  title: string;
+  tools: string[];
+  description: string;
 }
 
-export function validateReadOnlySql(sql: string): { ok: true; normalized: string } | { ok: false; reason: string } {
-  const trimmed = sql.trim().replace(/;\s*$/, "");
-  if (!trimmed) return { ok: false, reason: "SQL 不能为空。" };
-  if (/\/\*!/.test(trimmed)) {
-    return { ok: false, reason: "禁止在只读 SQL 中使用 MySQL 可执行条件注释（/*! ... */）。" };
+export interface EffectiveToolCatalogInput {
+  bot: BotConfig | null | undefined;
+  spaceCaps?: SpaceCapabilitiesConfig | null;
+  hasSpacePath: boolean;
+  hasMediaPublisher: boolean;
+  hasSendCard: boolean;
+  hasGenerateImages: boolean;
+  hasOpenImageStudio: boolean;
+  hasPaseoAdmin: boolean;
+  hasKnowledgeDeps: boolean;
+}
+
+export interface EffectiveToolCatalog {
+  /** Intersected policy (`bot.toolPolicy` ∩ `spaceCaps.builtin`, spaceCaps can only narrow). */
+  policy: EffectiveToolPolicy;
+  /** Intersected knowledge namespaces (`bot.knowledge.namespaces` ∩ `spaceCaps.knowledgeNamespaces`). */
+  knowledgeNamespaces: string[];
+  /** Exact active built-in tool names after policy, spaceCaps, runtime deps, and allow/deny filters. */
+  tools: Set<string>;
+  /** Non-empty active tool groups with aligned descriptions for TOOLS.md / system prompts. */
+  groups: EffectiveToolGroup[];
+}
+
+export const MEMORY_TOOL_NAMES = ["im_memory_search", "im_memory_save", "im_memory_forget"] as const;
+export const SCHEDULER_TOOL_NAMES = [
+  "im_schedule_create",
+  "im_schedule_list",
+  "im_schedule_update",
+  "im_schedule_toggle",
+  "im_schedule_delete",
+  "im_schedule_run",
+] as const;
+export const A2A_TOOL_NAMES = ["im_bots_list", "im_bot_ask"] as const;
+export const REPORT_TOOL_NAMES = ["im_report_publish"] as const;
+export const MEDIA_TOOL_NAMES = ["im_image_publish", "im_archive_publish"] as const;
+export const IMAGE_GEN_TOOL_NAMES = ["im_image_generate", "im_image_studio_open"] as const;
+export const CARD_TOOL_NAMES = ["im_card_send"] as const;
+export const KNOWLEDGE_TOOL_NAMES = ["im_knowledge_search", "im_knowledge_read"] as const;
+export const PASEO_ADMIN_TOOL_NAMES = [
+  "im_paseo_overview",
+  "im_paseo_project",
+  "im_paseo_workspace",
+  "im_paseo_plugin",
+  "im_paseo_agent",
+] as const;
+
+/**
+ * Compute the exact effective built-in tool catalog by intersecting:
+ *   1) `bot.toolPolicy` profile & flags
+ *   2) Space-level `capabilities.json` (can only narrow, never escalate)
+ *   3) Runtime dependency availability (`hasSpacePath`, `hasMediaPublisher`, etc.)
+ *   4) Explicit `allowedTools` / `deniedTools` lists
+ *
+ * Shared by tool registration (`tools.ts`), session prompt assembly (`memory.ts`),
+ * and Space capability rendering (`space-config.ts`) so tool availability and prompt
+ * instructions never drift.
+ */
+export function resolveEffectiveToolCatalog(input: EffectiveToolCatalogInput): EffectiveToolCatalog {
+  const botConfig = resolveBotConfig(input.bot);
+  const basePolicy = resolveEffectiveToolPolicy(botConfig);
+  const spaceCaps = input.spaceCaps ?? null;
+
+  const policy: EffectiveToolPolicy = spaceCaps
+    ? {
+        ...basePolicy,
+        allowMemory: basePolicy.allowMemory && botConfig.memory.enabled && spaceCaps.builtin.memory,
+        allowScheduler: basePolicy.allowScheduler && spaceCaps.builtin.scheduler,
+        allowA2a: basePolicy.allowA2a && spaceCaps.builtin.a2a,
+        allowKnowledge: basePolicy.allowKnowledge && botConfig.knowledge.enabled && spaceCaps.builtin.knowledge,
+      }
+    : basePolicy;
+
+  const allowedBaseNamespaces = botConfig.knowledge.enabled ? botConfig.knowledge.namespaces : [];
+  const isSafeKnowledgeNamespaceUri = (uri: string): boolean => {
+    const trimmed = uri.trim();
+    if (!trimmed || trimmed.includes("\0") || trimmed.includes("\\")) return false;
+    if (/%2e%2e/i.test(trimmed)) return false;
+    for (const seg of trimmed.split("/")) {
+      if (seg === "..") return false;
+      let decoded = seg;
+      try {
+        decoded = decodeURIComponent(seg);
+      } catch {
+        return false;
+      }
+      if (decoded === ".." || decoded.includes("/") || decoded.includes("\\")) return false;
+    }
+    return true;
+  };
+  const safeSpaceNamespaces = spaceCaps
+    ? spaceCaps.knowledgeNamespaces.filter(isSafeKnowledgeNamespaceUri)
+    : [];
+  const knowledgeNamespaces = policy.allowKnowledge
+    ? spaceCaps
+      ? allowedBaseNamespaces.length > 0
+        ? safeSpaceNamespaces.filter((ns) =>
+            allowedBaseNamespaces.some((base) => {
+              const b = base.replace(/\/+$/, "");
+              const n = ns.replace(/\/+$/, "");
+              return n === b || n.startsWith(`${b}/`);
+            }),
+          )
+        : safeSpaceNamespaces
+      : allowedBaseNamespaces
+    : [];
+
+  const denied = new Set(policy.deniedTools);
+  const allowed = policy.allowedTools.length ? new Set(policy.allowedTools) : null;
+  const isPermitted = (name: string): boolean => {
+    if (denied.has(name)) return false;
+    if (allowed && !allowed.has(name)) return false;
+    return true;
+  };
+
+  const tools = new Set<string>();
+  const groups: EffectiveToolGroup[] = [];
+
+  const addGroup = (
+    id: BuiltinToolGroupId,
+    title: string,
+    candidates: readonly string[],
+    describe: (activeTools: readonly string[]) => string,
+  ): void => {
+    const active = candidates.filter(isPermitted);
+    if (!active.length) return;
+    for (const name of active) tools.add(name);
+    groups.push({
+      id,
+      title,
+      tools: active,
+      description: describe(active),
+    });
+  };
+
+  if (input.hasSpacePath && policy.allowMemory) {
+    addGroup(
+      "memory",
+      "长期记忆",
+      MEMORY_TOOL_NAMES,
+      (active) => `使用 ${active.map((t) => `\`${t}\``).join(" / ")} 检索、沉淀或清理本机器人私域长期记忆。`,
+    );
   }
-  const stripped = stripSqlCommentsAndLiterals(trimmed).trim();
-  if (stripped.includes(";")) {
-    return { ok: false, reason: "禁止多语句拼接执行（检测到多余分号）。" };
+
+  if (policy.allowScheduler) {
+    const scopeHint =
+      policy.profile === "ops_triage_readonly"
+        ? "（当前为群聊只读排查模式：仅限当前会话，禁止跨群推送）"
+        : "（缺省自动投递到当前群聊或私聊会话）";
+    addGroup(
+      "scheduler",
+      "定时任务",
+      SCHEDULER_TOOL_NAMES,
+      (active) => `使用 ${active.map((t) => `\`${t}\``).join(" / ")} 全生命周期管理定时提醒与周期任务${scopeHint}。`,
+    );
   }
-  if (!ALLOWED_SQL_START_RE.test(stripped)) {
-    return { ok: false, reason: "仅允许只读查询语句（SELECT / SHOW / DESCRIBE / EXPLAIN / WITH）。" };
+
+  if (policy.allowA2a) {
+    addGroup(
+      "a2a",
+      "同伴协作（A2A）",
+      A2A_TOOL_NAMES,
+      (active) => `使用 ${active.map((t) => `\`${t}\``).join(" / ")} 发现同伴机器人并委派专业问题。`,
+    );
   }
-  const forbidden = FORBIDDEN_SQL_KEYWORDS_RE.exec(stripped);
-  if (forbidden) {
-    return { ok: false, reason: `SQL 包含被禁止的写/管理关键字：${forbidden[1]!.toUpperCase()}。` };
+
+  if (policy.allowReportPublish) {
+    addGroup(
+      "report",
+      "单页 HTML 报告发布",
+      REPORT_TOOL_NAMES,
+      (active) => `使用 ${active.map((t) => `\`${t}\``).join(" / ")} 将脱敏单文件 HTML 报告归档并签发只读分享链接。`,
+    );
   }
-  return { ok: true, normalized: trimmed };
+
+  if (input.hasMediaPublisher) {
+    const mediaCandidates: string[] = ["im_image_publish"];
+    if (input.hasSpacePath) mediaCandidates.push("im_archive_publish");
+    addGroup(
+      "media",
+      "媒体托管与压缩包打包",
+      mediaCandidates,
+      (active) => `使用 ${active.map((t) => `\`${t}\``).join(" / ")} 托管 Space 内图片或打包 .zip 生成内置媒体直链。`,
+    );
+  }
+
+  if (policy.allowImageGen) {
+    const imgCandidates: string[] = [];
+    if (input.hasGenerateImages) imgCandidates.push("im_image_generate");
+    if (input.hasOpenImageStudio) imgCandidates.push("im_image_studio_open");
+    if (imgCandidates.length) {
+      addGroup(
+        "imageGen",
+        "Gemini 生图与交互式工作台",
+        imgCandidates,
+        (active) => `使用 ${active.map((t) => `\`${t}\``).join(" / ")} 调用隔离 Gemini 子 Agent 生图或发送生图工作台卡片。`,
+      );
+    }
+  }
+
+  if (input.hasSendCard) {
+    addGroup(
+      "card",
+      "富媒体卡片推送",
+      CARD_TOOL_NAMES,
+      (active) => `使用 ${active.map((t) => `\`${t}\``).join(" / ")} 向当前 IM 会话主动发送结构化富媒体卡片。`,
+    );
+  }
+
+  if (
+    policy.allowKnowledge &&
+    input.hasKnowledgeDeps &&
+    knowledgeNamespaces.length > 0 &&
+    botConfig.memory.backend === "openviking"
+  ) {
+    addGroup(
+      "knowledge",
+      "静态业务知识库检索",
+      KNOWLEDGE_TOOL_NAMES,
+      (active) =>
+        `使用 ${active.map((t) => `\`${t}\``).join(" / ")} 检索已挂载的只读知识域（${knowledgeNamespaces.map((ns) => `\`${ns}\``).join("、")}）。`,
+    );
+  }
+
+  if (policy.allowPaseoAdmin && input.hasPaseoAdmin) {
+    addGroup(
+      "paseoAdmin",
+      "Paseo 宿主机与研发智能体管理",
+      PASEO_ADMIN_TOOL_NAMES,
+      (active) => `使用 ${active.map((t) => `\`${t}\``).join(" / ")} 管理 Paseo 项目、工作区、插件与研发智能体。`,
+    );
+  }
+
+  return {
+    policy,
+    knowledgeNamespaces,
+    tools,
+    groups,
+  };
 }
 
 // ── Report Slug & HTML Hygiene Validation ───────────────────────────────────

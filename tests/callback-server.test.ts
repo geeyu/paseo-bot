@@ -1,18 +1,26 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { PaseoApi } from "@getpaseo/client";
 import { Bridge, type BridgeDeps } from "../server/bridge.ts";
+import { BUILT_IN_REPORT_URL_RE } from "../server/callback-media.ts";
 import { CallbackServer, type CallbackContext, type CardActionSpec } from "../server/callback-server.ts";
 import type { ChannelAdapter } from "../server/channels/types.ts";
 import { buildYachSscardPayload } from "../server/channels/yach/cards.ts";
 import { DeferredRegistry } from "../server/deferred.ts";
+import { ManagerOpsService } from "../server/manager-ops.ts";
+import { ManagerStudioService } from "../server/manager-studio.ts";
+import { buildSessionMemoryContext, ensureSpaceScaffold, resolveSessionToolAvailability } from "../server/memory.ts";
 import { AgentQueue } from "../server/queue.ts";
 import { Router } from "../server/routing.ts";
+import { RuntimeDb } from "../server/runtime-db.ts";
+import { saveSpaceCapabilities } from "../server/space-config.ts";
 import { StateStore } from "../server/state-store.ts";
-import { connectionSchema, emptyPolicy, type Connection } from "../shared/config.ts";
+import { buildBotAgentTools } from "../server/tools.ts";
+import { WebhookManager } from "../server/webhooks.ts";
+import { connectionSchema, emptyBotConfig, emptyPolicy, type Connection } from "../shared/config.ts";
 import type { NormalizedMessage, OutboundCard, OutboundText, SendResult } from "../shared/model.ts";
 import { imSettings } from "../shared/settings.ts";
 
@@ -761,4 +769,599 @@ test("CallbackServer 自包含单页 HTML 报告托管（/report/<id>）：零�
     await server.stop();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("CallbackServer + RuntimeDb：重启后历史卡片按钮与生图会话 100% 存活、保留 msg_id 且互斥原子防重放", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-bot-cb-sqlite-"));
+  const db = new RuntimeDb(join(root, "runtime.sqlite"));
+  const mediaDir = join(root, "shared-media");
+  const secret = "sqlite-persist-hmac-secret-0123456789abcdef";
+  let currentNow = Date.now();
+  const handled: Array<{ spec: CardActionSpec; ctx: CallbackContext }> = [];
+  const studioRuns: Array<{ token: string; runCount: number }> = [];
+
+  const createServerInstance = () =>
+    new CallbackServer({
+      config: {
+        enabled: true,
+        host: "127.0.0.1",
+        port: 0,
+        publicBaseUrl: "https://callback.example.com/p/paseo-bot",
+        secret,
+      },
+      db,
+      mediaDir,
+      now: () => currentNow,
+      onAction: async (spec, ctx) => {
+        handled.push({ spec, ctx });
+      },
+      onStudioGenerate: async (session) => {
+        studioRuns.push({ token: session.token, runCount: session.runCount });
+        return { jobId: `st_run_${session.runCount}`, status: "running" };
+      },
+    });
+
+  const server1 = createServerInstance();
+  try {
+    assert.equal(await server1.start(), true);
+
+    // 1. 注册互斥按钮组并绑定 platform msg_id
+    const groupId = server1.createGroupId();
+    const allowBtn = server1.registerAction(groupId, {
+      kind: "permission_decision",
+      connectionId: "conn-sqlite-1",
+      chatId: "group:g_ops_1",
+      isGroup: true,
+      allowedActorIds: ["u_admin"],
+      agentId: "ag-sqlite-1",
+      requestId: "req-sqlite-1",
+      decision: "allow",
+      operationLabel: "bash: npm test",
+      cardTitle: "需要审批",
+      cardBody: "npm test",
+    })!;
+    const denyBtn = server1.registerAction(groupId, {
+      kind: "permission_decision",
+      connectionId: "conn-sqlite-1",
+      chatId: "group:g_ops_1",
+      isGroup: true,
+      allowedActorIds: ["u_admin"],
+      agentId: "ag-sqlite-1",
+      requestId: "req-sqlite-1",
+      decision: "deny",
+      operationLabel: "bash: npm test",
+      cardTitle: "需要审批",
+      cardBody: "npm test",
+    })!;
+    server1.attachMessageId(groupId, "900000000000000099");
+
+    // 2. 注册生图工作台会话并执行 1 次生成
+    const studioSess = server1.registerStudioSession(
+      {
+        botId: "conn-sqlite-1",
+        botName: "运维助手",
+        chatId: "group:g_ops_1",
+        initialPrompt: "画一张架构图",
+      },
+      120_000,
+    )!;
+    const run1Resp = await fetch(`http://127.0.0.1:${server1.boundPort!}/studio/${studioSess.token}/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "架构图 v1", count: 1, aspectRatio: "16:9", references: [] }),
+    });
+    assert.equal(run1Resp.status, 202);
+    assert.equal(studioRuns[0]?.runCount, 1);
+
+    // 3. 模拟 plugin reload：完全关闭 server1，用全新内存启动 server2
+    await server1.stop();
+    const server2 = createServerInstance();
+    try {
+      assert.equal(await server2.start(), true);
+      const base2 = `http://127.0.0.1:${server2.boundPort!}`;
+
+      // 3a. 生图会话存活且 runCount 从 SQLite 正确恢复并继续累加
+      const restoredSess = server2.getStudioSession(studioSess.token);
+      assert.ok(restoredSess);
+      assert.equal(restoredSess.runCount, 1);
+      const pageResp = await fetch(`${base2}/studio/${studioSess.token}`);
+      assert.equal(pageResp.status, 200);
+      const run2Resp = await fetch(`${base2}/studio/${studioSess.token}/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "架构图 v2", count: 1, aspectRatio: "16:9", references: [] }),
+      });
+      assert.equal(run2Resp.status, 202);
+      assert.equal(studioRuns[1]?.runCount, 2);
+
+      // 3b. 非管理员点击重载前的历史按钮 -> 403 且绝不消费按钮组
+      const unauth = await fetch(`${base2}/yach/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ current_user_id: "u_member", extra: allowBtn.extra }),
+      });
+      assert.equal(unauth.status, 403);
+      assert.equal(handled.length, 0);
+
+      // 3c. 管理员点击重载前的历史按钮 -> 200 成功执行并保留持久化 msg_id
+      const ok = await fetch(`${base2}/yach/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ current_user_id: "u_admin", current_user_name: "管理员", extra: allowBtn.extra }),
+      });
+      assert.equal(ok.status, 200);
+      assert.equal(handled.length, 1);
+      assert.equal(handled[0]!.ctx.messageId, "900000000000000099");
+
+      // 3d. 同组兄弟按钮（deny）与重复点击均被 SQLite 互斥事务拦截
+      const replayAllow = await fetch(`${base2}/yach/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ current_user_id: "u_admin", extra: allowBtn.extra }),
+      });
+      assert.equal(replayAllow.status, 200);
+      const replayDeny = await fetch(`${base2}/yach/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ current_user_id: "u_admin", extra: denyBtn.extra }),
+      });
+      assert.equal(replayDeny.status, 200);
+      assert.equal(handled.length, 1);
+
+      // 4. 再次重载 server3，历史已消费按钮组依然不会重放
+      await server2.stop();
+      const server3 = createServerInstance();
+      try {
+        assert.equal(await server3.start(), true);
+        const afterThird = await fetch(`http://127.0.0.1:${server3.boundPort!}/yach/action`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ current_user_id: "u_admin", extra: denyBtn.extra }),
+        });
+        assert.equal(afterThird.status, 200);
+        assert.equal(handled.length, 1);
+      } finally {
+        await server3.stop();
+      }
+    } finally {
+      await server2.stop();
+    }
+  } finally {
+    await server1.stop();
+    db.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("CallbackServer 异步流式媒体/归档/报告下载、缺失文件容错与 BUILT_IN_REPORT_URL_RE 校验", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-bot-stream-media-"));
+  const mediaDir = join(root, "shared-media");
+  const server = new CallbackServer({
+    config: {
+      enabled: true,
+      host: "127.0.0.1",
+      port: 0,
+      publicBaseUrl: "https://callback.example.com/p/paseo-bot",
+      secret: "stream-media-secret-1234",
+    },
+    mediaDir,
+    onAction: async () => {},
+  });
+
+  // 256 KiB 二进制内容与可压缩日志，验证流式管道完整性与异步 ZIP 打包
+  const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const largePngBytes = Buffer.concat([pngHeader, Buffer.alloc(256 * 1024, 0xab)]);
+  const largePngPath = join(root, "large.png");
+  const logPath = join(root, "trace.log");
+  await writeFile(largePngPath, largePngBytes);
+  await writeFile(logPath, "2026-12-25 INFO stream-ok\n".repeat(4_000), "utf8");
+
+  try {
+    assert.equal(await server.start(), true);
+    const localBase = `http://127.0.0.1:${server.boundPort!}`;
+
+    const media = await server.publishFile(largePngPath);
+    assert.ok(media);
+    const mediaHead = await fetch(`${localBase}/media/${media.filename}`, { method: "HEAD" });
+    assert.equal(mediaHead.status, 200);
+    assert.equal(Number(mediaHead.headers.get("content-length")), largePngBytes.byteLength);
+
+    const mediaGet = await fetch(`${localBase}/media/${media.filename}`);
+    assert.equal(mediaGet.status, 200);
+    assert.deepEqual(Buffer.from(await mediaGet.arrayBuffer()), largePngBytes);
+
+    const archive = await server.publishArchive([largePngPath, logPath], { name: "async-stream-pack" });
+    assert.ok(archive);
+    assert.equal(archive.fileCount, 2);
+    const zipGet = await fetch(`${localBase}/media/${archive.filename}`);
+    assert.equal(zipGet.status, 200);
+    const zipBuf = Buffer.from(await zipGet.arrayBuffer());
+    assert.equal(zipBuf.byteLength, archive.size);
+    assert.equal(zipBuf.readUInt32LE(0), 0x04034b50);
+
+    const html = `<!doctype html><html><body><pre>${"报告数据行\n".repeat(2_000)}</pre></body></html>`;
+    const report = await server.publishReport(html, { title: "流式大报告" });
+    assert.ok(report);
+    assert.match(report.url, BUILT_IN_REPORT_URL_RE);
+    assert.match("https://gw.example.com/s/short_123", BUILT_IN_REPORT_URL_RE);
+
+    const repGet = await fetch(`${localBase}/report/${report.id}`);
+    assert.equal(repGet.status, 200);
+    assert.equal(await repGet.text(), html);
+
+    // 删除底层报告文件后流式处理返回 404 不崩溃
+    await unlink(join(mediaDir, "reports", `${report.id}.html`));
+    const missingRep = await fetch(`${localBase}/report/${report.id}`);
+    assert.equal(missingRep.status, 404);
+  } finally {
+    await server.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Batch 2B 闭环：Webhook 行级 SQLite + ManagerOps 脱敏与失败告警 + Studio 目标归一化 + 单一工具事实源", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-bot-2b-closure-"));
+  const db = new RuntimeDb(join(root, "runtime.sqlite"));
+  const spaceDir = join(root, "space");
+  try {
+    // 1. WebhookManager 行级 SQLite 持久化（不写 webhooks.json）
+    const whPath = join(root, "webhooks.json");
+    const whMgr = new WebhookManager({
+      path: whPath,
+      db,
+      dispatch: async () => ({ ok: true }),
+    });
+    await whMgr.load();
+    const { webhook: wh1 } = await whMgr.upsert({
+      name: "Grafana 告警",
+      connectionId: "00000000-0000-4000-8000-000000000201",
+      chatId: "group:g1",
+      source: "grafana",
+    });
+    const { webhook: wh2 } = await whMgr.upsert({
+      name: "SLS 告警",
+      connectionId: "00000000-0000-4000-8000-000000000202",
+      chatId: "group:g2",
+      source: "sls",
+    });
+    assert.equal(db.listWebhooksRaw().length, 2);
+    assert.equal(await whMgr.remove(wh1.id), true);
+    assert.equal(db.listWebhooksRaw().length, 1);
+    await whMgr.removeForConnection(wh2.connectionId);
+    assert.equal(db.listWebhooksRaw().length, 0);
+
+    // 2. ManagerOpsService.dispatchWebhook 脱敏标题/字段并严格拦截投递失败（发告警 + 返回 ok:false）
+    const bot = connectionSchema.parse({
+      id: "00000000-0000-4000-8000-000000000201",
+      channel: "yach",
+      name: "线上排障助手",
+      enabled: true,
+      appKey: "k1",
+      target: null,
+      policy: emptyPolicy(),
+      bindings: {},
+      bot: {
+        ...emptyBotConfig(),
+        toolPolicy: {
+          ...emptyBotConfig().toolPolicy,
+          profile: "ops_triage_readonly",
+          deniedTools: ["im_schedule_delete"],
+        },
+      },
+      revision: 0,
+    }) as Connection;
+
+    const deliveredArgs: Array<{ text: string; title?: string; options?: unknown }> = [];
+    const alerts: Array<{ title: string; detail: string; category: string }> = [];
+    const ops = new ManagerOpsService({
+      registry: { get: (id: string) => (id === bot.id ? bot : undefined) } as never,
+      runtimeDb: db,
+      scheduler: {} as never,
+      webhooks: whMgr,
+      snapshots: {} as never,
+      healthMonitor: {} as never,
+      callbackServer: { publicBaseUrl: null, webhookUrl: () => null },
+      listActiveIds: () => [],
+      activate: async () => {},
+      deactivate: async () => {},
+      clearCachesOnRollback: () => {},
+      resolveSpacePath: async () => spaceDir,
+      connectInternal: async () => ({ id: bot.id }),
+      runBotPrompt: async () => "检测完成，泄露测试密钥 sk-proj-0123456789abcdefghijklmnopqrstuvwxyz",
+      deliverOutboundText: async (_conn, _chatId, text, card, options) => {
+        deliveredArgs.push({ text, title: card?.title, options });
+        return { delivered: false, chatId: null, error: "未配置有效投递目标" };
+      },
+      emitAlert: async (alert) => {
+        alerts.push({ title: alert.title, detail: alert.detail, category: alert.category });
+      },
+      emitChange: () => {},
+    });
+
+    const dispatchRes = await ops.dispatchWebhook(wh1, {
+      title: "告警 token=whk_0123456789abcdef0123456789abcdef0123456789abcdef",
+      severity: "critical",
+      fingerprint: "fp-1",
+      summary: "boom",
+      prompt: "diagnose",
+    });
+    assert.equal(dispatchRes.ok, false, "投递未送达时严禁返回假成功");
+    assert.equal(dispatchRes.summary, "未配置有效投递目标");
+    assert.equal(deliveredArgs[0]?.title?.includes("whk_0123456789"), false, "卡片标题必须经 DLP 脱敏");
+    assert.equal(deliveredArgs[0]?.text.includes("sk-proj-0123456789"), false, "正文必须传已脱敏 safeReply");
+    assert.equal(alerts.length, 1);
+    assert.equal(alerts[0]?.category, "webhook_delivery_failed");
+    const events = db.list(bot.id, 10);
+    assert.equal(events[0]?.status, "error");
+
+    // 3. ManagerStudioService 目标地址幂等归一化 + onCardSent 回调
+    const studioDelivered: Array<{ chatId: string | null; text: string; options?: unknown }> = [];
+    const registeredSessions: Array<{ chatId: string }> = [];
+    const studioSvc = new ManagerStudioService({
+      registry: { get: (id: string) => (id === bot.id ? bot : undefined) } as never,
+      runtimeDb: db,
+      callbackServer: {
+        active: true,
+        publicBaseUrl: "https://cb.example.com",
+        publishFile: async () => null,
+        publishDataUri: async () => null,
+        registerStudioSession: (spec) => {
+          registeredSessions.push({ chatId: spec.chatId });
+          return { token: "tok_demo", url: "https://cb.example.com/studio/tok_demo", expiresAt: Date.now() + 60_000 };
+        },
+      },
+      signal: new AbortController().signal,
+      daemon: async () => ({}) as never,
+      requireSpacePath: async () => ({ connection: bot, spacePath: spaceDir }),
+      resolveSpacePath: async () => spaceDir,
+      resolveTargetChatIdForSchedule: (_conn, explicit) => explicit,
+      deliverOutboundText: async (_conn, chatId, text, _card, options) => {
+        studioDelivered.push({ chatId, text, options });
+        return { delivered: true, chatId, messageId: "m-st-1" };
+      },
+      paseoUrlForAgent: () => undefined,
+      makeLogger: () => () => {},
+      emitChange: () => {},
+    });
+
+    await studioSvc.sendBotCard({
+      id: bot.id,
+      chatId: "group:group:g_ops_1",
+      kind: "notice",
+      title: "日报",
+      summary: "包含密钥 whk_0123456789abcdef0123456789abcdef0123456789abcdef",
+    });
+    assert.equal(studioDelivered[0]?.chatId, "group:g_ops_1");
+    assert.equal(studioDelivered[0]?.text.includes("whk_0123456789"), false);
+
+    await studioSvc.openBotImageStudio({ id: bot.id, chatId: "group:group:g_ops_1" });
+    assert.equal(registeredSessions[0]?.chatId, "group:g_ops_1");
+    assert.deepEqual(studioDelivered[1]?.options, {
+      source: "studio",
+      sourceId: "tok_demo",
+      sourceName: `🎨 ${bot.name} · 生图工作台`,
+    });
+
+    // 4. 单一有效工具事实源：SOUL.md / TOOLS.md / buildSessionMemoryContext / buildBotAgentTools 完全对齐
+    await ensureSpaceScaffold(spaceDir, { name: bot.name, botConfig: bot.bot });
+    const savedCaps = await saveSpaceCapabilities(
+      spaceDir,
+      bot.name,
+      {
+        version: 1,
+        builtin: { memory: true, scheduler: true, a2a: true, knowledge: true },
+        knowledgeNamespaces: ["viking://resources/demo"],
+        toolGuides: [],
+        extraPrompt: "",
+      },
+      bot.bot,
+    );
+    assert.equal(savedCaps.toolsMarkdown.includes("im_bot_ask"), false, "TOOLS.md 不得出现被 ops_triage_readonly 禁用的 A2A 工具");
+    assert.equal(savedCaps.toolsMarkdown.includes("im_schedule_delete"), false, "TOOLS.md 不得出现 deniedTools 工具");
+    assert.equal(savedCaps.toolsMarkdown.includes("im_knowledge_search"), false, "local 后端下 TOOLS.md 不得出现知识库工具");
+
+    const promptCtx = await buildSessionMemoryContext(spaceDir, bot.bot, {
+      botName: bot.name,
+      hasMediaPublisher: false,
+      hasSendCard: true,
+    });
+    assert.equal(promptCtx.includes("im_bot_ask"), false, "SOUL.md 与系统提示词不得出现禁用的 A2A 工具");
+    assert.equal(promptCtx.includes("im_schedule_delete"), false, "系统提示词不得出现 deniedTools 工具");
+    assert.equal(promptCtx.includes("im_archive_publish"), false, "无媒体服务时系统提示词不得出现 im_archive_publish");
+    assert.ok(promptCtx.includes("im_card_send"));
+
+    const cardSentEvents: Array<{ messageId: string | null }> = [];
+    const tools = buildBotAgentTools({
+      bot,
+      spacePath: spaceDir,
+      defaultChatId: "group:g_ops_1",
+      a2aTrace: [],
+      scheduler: {} as never,
+      a2a: {} as never,
+      sendCard: async () => ({ delivered: true, chatId: "group:g_ops_1", messageId: "mid-99", coverImageUrl: null }),
+      onCardSent: (res) => cardSentEvents.push({ messageId: res.messageId }),
+      onMemoryChanged: () => {},
+    });
+    const cardTool = tools.find((t) => t.name === "im_card_send")!;
+    await cardTool.execute({ title: "测试卡", summary: "ok" }, {} as never);
+    assert.deepEqual(cardSentEvents, [{ messageId: "mid-99" }]);
+
+    // 5. queued 卡片语义：sendBotCard 透传 queued 且 im_card_send 视为成功并回调 onCardSent（防 LLM 重复发卡）
+    const queuedStudioSvc = new ManagerStudioService({
+      registry: { get: (id: string) => (id === bot.id ? bot : undefined) } as never,
+      runtimeDb: db,
+      callbackServer: {
+        active: false,
+        publicBaseUrl: null,
+        publishFile: async () => null,
+        publishDataUri: async () => null,
+        registerStudioSession: () => null,
+      },
+      signal: new AbortController().signal,
+      daemon: async () => ({}) as never,
+      requireSpacePath: async () => ({ connection: bot, spacePath: spaceDir }),
+      resolveSpacePath: async () => spaceDir,
+      resolveTargetChatIdForSchedule: (_conn, explicit) => explicit,
+      deliverOutboundText: async (_conn, chatId) => ({
+        delivered: false,
+        queued: true,
+        chatId,
+        error: "通道离线已入队",
+      }),
+      paseoUrlForAgent: () => undefined,
+      makeLogger: () => () => {},
+      emitChange: () => {},
+    });
+    const queuedCardRes = await queuedStudioSvc.sendBotCard({
+      id: bot.id,
+      chatId: "group:g_ops_1",
+      kind: "notice",
+      title: "离线排队卡",
+      summary: "排队正文",
+    });
+    assert.equal(queuedCardRes.delivered, true);
+    assert.equal(queuedCardRes.queued, true);
+
+    const queuedFacts: Array<{ queued?: boolean; delivered: boolean }> = [];
+    const queuedTools = buildBotAgentTools({
+      bot,
+      spacePath: spaceDir,
+      defaultChatId: "group:g_ops_1",
+      a2aTrace: [],
+      scheduler: {} as never,
+      a2a: {} as never,
+      sendCard: async () => ({
+        delivered: false,
+        queued: true,
+        chatId: "group:g_ops_1",
+        messageId: null,
+        coverImageUrl: null,
+      }),
+      onCardSent: (res) => queuedFacts.push({ queued: res.queued, delivered: res.delivered }),
+      onMemoryChanged: () => {},
+    });
+    const queuedCardTool = queuedTools.find((t) => t.name === "im_card_send")!;
+    const queuedToolExec = await queuedCardTool.execute({ title: "排队通知", summary: "ok" }, {} as never);
+    assert.equal(queuedToolExec.isError, undefined, "queued=true 卡片必须视为成功而非 isError");
+    assert.ok(queuedToolExec.text?.includes("已入队等待发送"));
+    assert.deepEqual(queuedFacts, [{ queued: true, delivered: false }]);
+
+    // 6. resolveSessionToolAvailability 统一计算 internal / 无 Space / 无媒体网关可用性
+    assert.deepEqual(
+      resolveSessionToolAvailability(bot.bot, { channel: "internal", hasSpace: true, hasMediaPublisher: true }),
+      {
+        hasSpacePath: true,
+        hasMediaPublisher: true,
+        hasSendCard: false,
+        hasGenerateImages: true,
+        hasOpenImageStudio: false,
+        hasPaseoAdmin: true,
+        hasKnowledgeDeps: true,
+      },
+    );
+    assert.deepEqual(
+      resolveSessionToolAvailability(bot.bot, { channel: "yach", hasSpace: false, hasMediaPublisher: true }),
+      {
+        hasSpacePath: false,
+        hasMediaPublisher: true,
+        hasSendCard: true,
+        hasGenerateImages: false,
+        hasOpenImageStudio: false,
+        hasPaseoAdmin: true,
+        hasKnowledgeDeps: true,
+      },
+    );
+    assert.deepEqual(
+      resolveSessionToolAvailability(bot.bot, { channel: "yach", hasSpace: true, hasMediaPublisher: false }),
+      {
+        hasSpacePath: true,
+        hasMediaPublisher: false,
+        hasSendCard: true,
+        hasGenerateImages: true,
+        hasOpenImageStudio: false,
+        hasPaseoAdmin: true,
+        hasKnowledgeDeps: true,
+      },
+    );
+  } finally {
+    db.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("CallbackServer 回归：64 位 msg_id 严格边界匹配（拒绝误截断非纯数字串）与并发启动期 stop 防端口泄漏", async () => {
+  const handled: Array<{ messageId: string | null }> = [];
+  const server = new CallbackServer({
+    config: {
+      enabled: true,
+      host: "127.0.0.1",
+      port: 0,
+      publicBaseUrl: "https://callback.example.com/p/paseo-bot",
+      secret: "strict-msgid-secret-0123456789abcdef",
+    },
+    onAction: async (_spec, ctx) => {
+      handled.push({ messageId: ctx.messageId });
+    },
+  });
+
+  try {
+    assert.equal(await server.start(), true);
+    const base = `http://127.0.0.1:${server.boundPort!}`;
+
+    // 1. 字符串非纯数字 msg_id ("123abc") 严禁被旧正则误截断成 "123"
+    const g1 = server.createGroupId();
+    const b1 = server.registerAction(g1, {
+      kind: "reminder_ack",
+      connectionId: "c1",
+      chatId: "user:u1",
+      scheduleName: "s1",
+      cardTitle: "t1",
+      cardBody: "b1",
+    })!;
+    const r1 = await fetch(`${base}/yach/action`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ current_user_id: "u1", msg_id: "123abc", extra: b1.extra }),
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(handled[0]?.messageId, "123abc");
+
+    // 2. 字符串纯 64 位数字 msg_id ("100000000000000009") 完整保留
+    const g2 = server.createGroupId();
+    const b2 = server.registerAction(g2, {
+      kind: "reminder_ack",
+      connectionId: "c1",
+      chatId: "user:u1",
+      scheduleName: "s2",
+      cardTitle: "t2",
+      cardBody: "b2",
+    })!;
+    const r2 = await fetch(`${base}/yach/action`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ current_user_id: "u1", msg_id: "100000000000000009", extra: b2.extra }),
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(handled[1]?.messageId, "100000000000000009");
+  } finally {
+    await server.stop();
+  }
+
+  // 3. 启动期间并发 stop() 不得泄漏监听端口
+  const raceServer = new CallbackServer({
+    config: {
+      enabled: true,
+      host: "127.0.0.1",
+      port: 0,
+      publicBaseUrl: "https://callback.example.com/p/paseo-bot",
+      secret: "stop-race-secret-0123456789abcdef",
+    },
+    onAction: async () => {},
+  });
+  const startPromise = raceServer.start();
+  await raceServer.stop();
+  const started = await startPromise;
+  assert.equal(started, false);
+  assert.equal(raceServer.active, false);
+  assert.equal(raceServer.boundPort, null);
 });

@@ -154,20 +154,94 @@ function pendingQuestions(result: WaitResult): PendingQuestionRequest[] {
   });
 }
 
+export interface WaitForTaskOptions {
+  timeoutMs?: number;
+  onTimeout?: () => Promise<void> | void;
+}
+
 /** Wait for the current turn, relaying async question forms (and optionally
  * blocking tool permissions when an interactive callback channel can approve
- * them in-band). Unhandled blocking permissions end the wait. */
+ * them in-band). Unhandled blocking permissions end the wait. When an overall
+ * `timeoutMs` budget is supplied, exceeding it stops the agent and aborts the
+ * wait so per-conversation queues never deadlock indefinitely. */
 export async function waitForTask(
   agent: Agent,
   signal: AbortSignal,
   onAsyncQuestion?: (question: ParsedQuestion) => Promise<void>,
   priorQuestions: ReadonlySet<string> = new Set(),
   onBlockingPermission?: (request: BlockingPermissionRequest) => Promise<boolean>,
+  timeoutOrOptions?: number | WaitForTaskOptions,
 ): Promise<WaitResult> {
+  const options: WaitForTaskOptions =
+    typeof timeoutOrOptions === "number" ? { timeoutMs: timeoutOrOptions } : (timeoutOrOptions ?? {});
+  const timeoutMs =
+    typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? options.timeoutMs
+      : undefined;
+  const deadline = timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
+
+  const abortOnTimeout = async (): Promise<never> => {
+    const stoppable = agent as unknown as {
+      stop?: () => Promise<unknown>;
+      cancel?: () => Promise<unknown>;
+    };
+    if (typeof stoppable.stop === "function") {
+      await stoppable.stop().catch(() => {});
+    } else if (typeof stoppable.cancel === "function") {
+      await stoppable.cancel().catch(() => {});
+    }
+    if (options.onTimeout) {
+      await Promise.resolve(options.onTimeout()).catch(() => {});
+    }
+    throw new UserFacingError("后台任务执行超时，已自动中止以释放队列。");
+  };
+
+  const sleepBounded = async (ms: number): Promise<void> => {
+    if (deadline === undefined) {
+      await sleep(ms, signal);
+      return;
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      await abortOnTimeout();
+    }
+    await sleep(Math.min(ms, remaining), signal);
+  };
+
   const notifiedBlocking = new Set<string>();
   while (!signal.aborted) {
-    const result = await abortable(agent.waitForFinish(60_000), signal);
-    if (result.status === "timeout") continue;
+    let result: WaitResult;
+    if (deadline !== undefined) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        return await abortOnTimeout();
+      }
+      const waitBudget = Math.min(60_000, remaining);
+      const timerCtrl = new AbortController();
+      const timer = setTimeout(() => timerCtrl.abort(), remaining);
+      try {
+        result = await abortable(
+          agent.waitForFinish(waitBudget),
+          AbortSignal.any([signal, timerCtrl.signal]),
+        );
+      } catch (error) {
+        if (!signal.aborted && timerCtrl.signal.aborted) {
+          return await abortOnTimeout();
+        }
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
+    } else {
+      result = await abortable(agent.waitForFinish(60_000), signal);
+    }
+
+    if (result.status === "timeout") {
+      if (deadline !== undefined && Date.now() >= deadline) {
+        return await abortOnTimeout();
+      }
+      continue;
+    }
     if (result.status !== "permission") return result;
     const permissions = pendingQuestions(result);
     if (!permissions.length) return result;
@@ -198,7 +272,7 @@ export async function waitForTask(
         }
       }
       if (!allHandled) return result;
-      await sleep(1000, signal);
+      await sleepBounded(1000);
       continue;
     }
 
@@ -208,7 +282,7 @@ export async function waitForTask(
       .map(questionFrom)
       .find((value) => value !== undefined);
     if (question) await onAsyncQuestion(question);
-    await sleep(1000, signal);
+    await sleepBounded(1000);
   }
   throw new Error("接收器已重载");
 }

@@ -44,6 +44,10 @@ export const CONSOLE_INDEX_HTML = `<!doctype html>
           </div>
         </div>
         <div class="top-actions">
+          <button type="button" class="alert-badge-btn hidden" id="btn-ops-alert-badge" title="查看未处理告警与投递死信">
+            <span>告警/死信</span>
+            <span class="badge" id="ops-alert-badge-count">0</span>
+          </button>
           <select id="global-bot" class="select-sm" aria-label="筛选机器人"></select>
           <button type="button" class="btn btn-sec" id="btn-health">立即巡检</button>
           <button type="button" class="btn btn-sec" id="btn-refresh">刷新</button>
@@ -56,7 +60,7 @@ export const CONSOLE_INDEX_HTML = `<!doctype html>
           <button type="button" class="seg-btn" data-tab="memory" role="tab" aria-selected="false">记忆库</button>
           <button type="button" class="seg-btn" data-tab="space" role="tab" aria-selected="false">能力与文件</button>
           <button type="button" class="seg-btn" data-tab="webhooks" role="tab" aria-selected="false">Webhook</button>
-          <button type="button" class="seg-btn" data-tab="ops" role="tab" aria-selected="false">运维与健康</button>
+          <button type="button" class="seg-btn" data-tab="ops" role="tab" aria-selected="false">运维与健康<span class="badge hidden" id="nav-ops-badge">0</span></button>
         </div>
         <div class="embed-bot-pick embed-only">
           <select id="embed-bot" class="select-sm" aria-label="筛选机器人"></select>
@@ -410,6 +414,17 @@ export const CONSOLE_INDEX_HTML = `<!doctype html>
           <button type="button" class="btn btn-sec" id="btn-ops-health">重新巡检</button>
         </div>
 
+        <div id="ops-alerts-section" class="stack-sm" style="margin-bottom:18px;">
+          <div class="section-head" style="margin-bottom:0;">
+            <div>
+              <h3>主人告警与投递死信</h3>
+              <p class="muted" id="ops-alert-summary">当前无未处理告警或投递死信</p>
+            </div>
+          </div>
+          <div class="card" id="alert-list"></div>
+          <div class="card" id="dead-letter-list"></div>
+        </div>
+
         <div class="card" id="bot-list"></div>
 
         <div class="section-head sub-head">
@@ -743,6 +758,54 @@ textarea { resize: vertical; line-height: 1.55; }
 .pill.danger { background: var(--danger-soft); color: var(--danger); }
 .pill.accent { background: var(--accent-soft); color: var(--accent); }
 
+.badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9999px;
+  background: var(--danger);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  margin-left: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.alert-badge-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 9999px;
+  border: 1px solid rgba(220, 38, 38, 0.25);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.alert-badge-btn .badge { margin-left: 0; }
+.card-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 16px;
+  background: var(--subtle-2);
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
 .switch-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .switch-tile {
   display: flex;
@@ -836,8 +899,9 @@ textarea { resize: vertical; line-height: 1.55; }
   .grid-2, .switch-grid { grid-template-columns: 1fr; }
   .row { flex-direction: column; align-items: stretch; }
   .row-actions { justify-content: flex-end; }
-  input[type="text"], input[type="search"], input[type="number"], input[type="datetime-local"], select, textarea {
+  input[type="text"], input[type="search"], input[type="number"], input[type="datetime-local"], select, .select-sm, textarea {
     font-size: 16px;
+    max-width: 100%;
   }
 }
 `;
@@ -872,6 +936,8 @@ const state = {
   webhookBaseUrl: null,
   health: null,
   activity: [],
+  alerts: [],
+  deadLetters: [],
   snapshots: [],
   memoryOverview: null,
   spaceSnapshot: null,
@@ -1004,17 +1070,116 @@ function populateBotSelects() {
   refreshScheduleChatPicker();
 }
 
+function normalizeConversationChatId(channel, rawKey) {
+  const raw = String(rawKey || "").trim();
+  const internalSynthetic = /^(?:playground|schedule|heartbeat|webhook|a2a|consolidate):/i;
+  if (!raw || internalSynthetic.test(raw)) return "";
+  const ch = String(channel || "").trim().toLowerCase();
+  const bare = new Set(["user", "user:", "group", "group:", "c2c", "c2c:", "dm", "dm:", "guild", "guild:", "channel", "channel:"]);
+  const firstSeg = (s) => {
+    const seg = String(s || "").split(":")[0].trim();
+    return seg && !bare.has(seg) ? seg : "";
+  };
+
+  if (ch === "yach") {
+    if (raw.startsWith("group:group:")) {
+      const id = firstSeg(raw.slice("group:group:".length));
+      return id ? \`group:\${id}\` : "";
+    }
+    if (raw.startsWith("group:")) {
+      const id = firstSeg(raw.slice("group:".length));
+      return id ? \`group:\${id}\` : "";
+    }
+    if (raw.startsWith("dm:user:")) {
+      const id = firstSeg(raw.slice("dm:user:".length));
+      return id ? \`user:\${id}\` : "";
+    }
+    if (raw.startsWith("user:")) {
+      const id = firstSeg(raw.slice("user:".length));
+      return id ? \`user:\${id}\` : "";
+    }
+    if (raw.startsWith("dm:")) {
+      const id = firstSeg(raw.slice("dm:".length));
+      return id ? \`user:\${id}\` : "";
+    }
+    return bare.has(raw) ? "" : raw;
+  }
+
+  if (ch === "qq") {
+    if (raw.startsWith("group:guild:")) {
+      const id = firstSeg(raw.slice("group:guild:".length));
+      return id ? \`guild:\${id}\` : "";
+    }
+    if (raw.startsWith("group:channel:")) {
+      const id = firstSeg(raw.slice("group:channel:".length));
+      return id ? \`channel:\${id}\` : "";
+    }
+    if (raw.startsWith("guild:")) {
+      const id = firstSeg(raw.slice("guild:".length));
+      return id ? \`guild:\${id}\` : "";
+    }
+    if (raw.startsWith("channel:")) {
+      const id = firstSeg(raw.slice("channel:".length));
+      return id ? \`channel:\${id}\` : "";
+    }
+    if (raw.startsWith("group:group:")) {
+      const id = firstSeg(raw.slice("group:group:".length));
+      return id ? \`group:\${id}\` : "";
+    }
+    if (raw.startsWith("group:")) {
+      const id = firstSeg(raw.slice("group:".length));
+      return id ? \`group:\${id}\` : "";
+    }
+    if (raw.startsWith("dm:c2c:")) {
+      const id = firstSeg(raw.slice("dm:c2c:".length));
+      return id ? \`c2c:\${id}\` : "";
+    }
+    if (raw.startsWith("c2c:")) {
+      const id = firstSeg(raw.slice("c2c:".length));
+      return id ? \`c2c:\${id}\` : "";
+    }
+    if (raw.startsWith("dm:")) {
+      return firstSeg(raw.slice("dm:".length));
+    }
+    return bare.has(raw) ? "" : raw;
+  }
+
+  if (ch === "feishu") {
+    let v = raw;
+    while (v.startsWith("group:") || v.startsWith("dm:")) {
+      v = v.startsWith("group:") ? v.slice("group:".length).trim() : v.slice("dm:".length).trim();
+    }
+    const omtIdx = v.indexOf(":omt_");
+    if (omtIdx >= 0) v = v.slice(0, omtIdx);
+    v = v.split(":")[0].trim();
+    return v && !internalSynthetic.test(v) && !bare.has(v) ? v : "";
+  }
+
+  if (ch === "weixin") {
+    let v = raw;
+    while (v.startsWith("dm:") || v.startsWith("group:")) {
+      v = v.startsWith("dm:") ? v.slice("dm:".length).trim() : v.slice("group:".length).trim();
+    }
+    return v && !internalSynthetic.test(v) && !bare.has(v) ? v : "";
+  }
+
+  const m = /^(?:dm|group):(.*)$/.exec(raw);
+  const v = (m ? m[1] : raw).trim();
+  return v && !internalSynthetic.test(v) && !bare.has(v) ? v : "";
+}
+
 function refreshScheduleChatPicker() {
   const bot = state.bots.find((b) => b.id === $("sched-bot").value);
   const items = [];
   if (bot) {
     for (const g of bot.groups || []) {
-      items.push({ value: g.id, label: \`群聊 · \${g.title || g.id}\` });
+      const gid = normalizeConversationChatId(bot.channel, g.id) || g.id;
+      if (gid && !items.some((i) => i.value === gid)) {
+        items.push({ value: gid, label: \`群聊 · \${g.title || gid}\` });
+      }
     }
     for (const c of bot.conversations || []) {
-      const m = /^(?:dm|group):(.*)$/.exec(c.key || "");
-      if (!m) continue;
-      const cid = m[1];
+      const cid = normalizeConversationChatId(bot.channel, c.key || "");
       if (cid && !items.some((i) => i.value === cid)) {
         items.push({ value: cid, label: \`会话 · \${c.title || cid}\` });
       }
@@ -1332,10 +1497,29 @@ async function loadSpaceTab(force = false) {
     $("space-path-label").textContent = \`当前机器人：\${bot?.name || ""} · Space：\${spaceRes.spacePath || "未绑定本地目录"}\`;
 
     const c = capRes.capabilities;
-    $("cap-memory").checked = Boolean(c?.builtin?.memory);
-    $("cap-scheduler").checked = Boolean(c?.builtin?.scheduler);
-    $("cap-a2a").checked = Boolean(c?.builtin?.a2a);
-    $("cap-knowledge").checked = Boolean(c?.builtin?.knowledge);
+    const locks = capRes.toolPolicyLocks?.lockedBuiltin || {};
+    const bindCapCheckbox = (id, key, defaultSub) => {
+      const input = $(id);
+      const lockReason = locks[key];
+      const tile = input.closest(".switch-tile");
+      const subEl = tile?.querySelector(".row-sub");
+      if (lockReason) {
+        input.checked = false;
+        input.disabled = true;
+        if (tile) tile.title = lockReason;
+        if (subEl) subEl.textContent = lockReason;
+      } else {
+        input.disabled = false;
+        input.checked = Boolean(c?.builtin?.[key]);
+        if (tile) tile.title = "";
+        if (subEl) subEl.textContent = defaultSub;
+      }
+    };
+    bindCapCheckbox("cap-memory", "memory", "im_memory_* 检索与沉淀");
+    bindCapCheckbox("cap-scheduler", "scheduler", "im_schedule_* 自助管理提醒");
+    bindCapCheckbox("cap-a2a", "a2a", "im_bots_list / im_bot_ask");
+    bindCapCheckbox("cap-knowledge", "knowledge", "im_knowledge_search / read");
+    $("cap-namespaces").disabled = Boolean(locks.knowledge);
     $("cap-namespaces").value = (c?.knowledgeNamespaces || []).join("\\n");
     $("cap-extra-prompt").value = c?.extraPrompt || "";
     $("tools-md-preview").textContent = state.toolsMarkdown;
@@ -1413,7 +1597,115 @@ function renderWebhooks() {
 
 // ── TAB 5: OPS & HEALTH ─────────────────────────────────────────────────────
 
+function updateAlertBadges() {
+  const openCount = (state.alerts || []).length;
+  const deadCount = (state.deadLetters || []).length;
+  const total = openCount + deadCount;
+  const topBtn = $("btn-ops-alert-badge");
+  const topCnt = $("ops-alert-badge-count");
+  const navCnt = $("nav-ops-badge");
+  if (topBtn && topCnt) {
+    topBtn.classList.toggle("hidden", total === 0);
+    topCnt.textContent = String(total);
+  }
+  if (navCnt) {
+    navCnt.classList.toggle("hidden", total === 0);
+    navCnt.textContent = String(total);
+  }
+}
+
+function renderAlertsAndDeadLetters() {
+  const botMap = new Map(state.bots.map((b) => [b.id, b.name]));
+  const alerts = state.filterBotId
+    ? state.alerts.filter((a) => !a.botId || a.botId === state.filterBotId)
+    : state.alerts;
+  const deadLetters = state.filterBotId
+    ? state.deadLetters.filter((d) => d.botId === state.filterBotId)
+    : state.deadLetters;
+
+  const summary = $("ops-alert-summary");
+  if (summary) {
+    summary.textContent =
+      alerts.length || deadLetters.length
+        ? \`待处理告警 \${alerts.length} 条 · 投递异常/死信 \${deadLetters.length} 条\`
+        : "当前无未处理告警或投递死信";
+  }
+
+  const sevPill = (sev) => (sev === "critical" ? "danger" : sev === "warning" ? "warn" : "accent");
+  const sevLabel = (sev) => (sev === "critical" ? "严重" : sev === "warning" ? "告警" : "提醒");
+
+  $("alert-list").innerHTML =
+    \`<div class="card-bar"><span>未处理主人告警（\${alerts.length}）</span><span class="muted">状态：open</span></div>\` +
+    (alerts.length
+      ? alerts
+          .map(
+            (a) => \`
+          <div class="row">
+            <div class="row-main">
+              <div class="row-title-line">
+                <span class="row-title">\${esc(a.title || a.dedupeKey || a.id)}</span>
+                <span class="pill \${sevPill(a.severity)}">\${esc(sevLabel(a.severity))}</span>
+                <span class="pill">累计 \${Number(a.occurrences || 1)} 次</span>
+                \${a.category ? \`<span class="pill">\${esc(a.category)}</span>\` : ""}
+              </div>
+              <div class="row-sub">
+                \${a.botId ? \`\${esc(botMap.get(a.botId) || a.botId)} · \` : ""}\${esc(fmtTime(a.updatedAt || a.createdAt))}
+                \${a.chatId ? \` · 会话 \${esc(a.chatId)}\` : ""}
+              </div>
+              \${a.detail ? \`<div class="row-sub" style="color:var(--danger);">错因：\${esc(a.detail)}</div>\` : ""}
+              \${a.playbookHint ? \`<div class="row-sub">建议：\${esc(a.playbookHint)}</div>\` : ""}
+            </div>
+            <div class="row-actions">
+              <button type="button" class="btn btn-sec btn-sm" data-alert-ack="\${esc(a.id)}">确认已阅</button>
+            </div>
+          </div>\`,
+          )
+          .join("")
+      : \`<div class="empty">暂无未处理告警</div>\`);
+
+  $("dead-letter-list").innerHTML =
+    \`<div class="card-bar"><span>投递死信与结果不确定队列（\${deadLetters.length}）</span><span class="muted">支持原路重发、转发给主人或丢弃</span></div>\` +
+    (deadLetters.length
+      ? deadLetters
+          .map((d) => {
+            const isUncertain = d.status === "uncertain";
+            const preview = String(d.preview || d.payload?.text || "").replace(/\\s+/g, " ").trim();
+            const discKey = \`disc-outbox:\${d.id}\`;
+            return \`
+            <div class="row">
+              <div class="row-main">
+                <div class="row-title-line">
+                  <span class="row-title">\${esc(d.sourceName || d.source || d.id)}</span>
+                  <span class="pill \${isUncertain ? "warn" : "danger"}">\${isUncertain ? "结果不确定" : "死信"}</span>
+                  \${d.channel ? \`<span class="pill">\${esc(d.channel)}</span>\` : ""}
+                </div>
+                <div class="row-sub">
+                  \${esc(botMap.get(d.botId) || d.botId || "")} → \${esc(d.chatId || "—")}
+                  · 尝试 \${Number(d.attempts || 0)}/\${Number(d.maxAttempts || 0)}
+                  · \${esc(fmtTime(d.updatedAt || d.createdAt))}
+                </div>
+                \${d.lastError ? \`<div class="row-sub" style="color:var(--danger);">错因：\${esc(d.lastError)}\${d.errorCode ? \`（\${esc(d.errorCode)}）\` : ""}</div>\` : ""}
+                \${preview ? \`<div class="row-sub">预览：\${esc(preview.slice(0, 180))}</div>\` : ""}
+              </div>
+              <div class="row-actions">
+                <button type="button" class="btn btn-pri btn-sm" data-outbox-replay="\${esc(d.id)}">原路重发</button>
+                <button type="button" class="btn btn-sec btn-sm" data-outbox-forward="\${esc(d.id)}">转发给我</button>
+                \${
+                  state.confirmKey === discKey
+                    ? \`<button type="button" class="btn btn-danger btn-sm" data-outbox-discard-confirm="\${esc(d.id)}">确认丢弃</button>
+                       <button type="button" class="btn btn-ghost btn-sm" data-cancel-confirm="1">取消</button>\`
+                    : \`<button type="button" class="btn btn-ghost btn-sm" data-ask-confirm="\${esc(discKey)}">丢弃</button>\`
+                }
+              </div>
+            </div>\`;
+          })
+          .join("")
+      : \`<div class="empty">暂无投递死信</div>\`);
+}
+
 function renderOps() {
+  updateAlertBadges();
+  renderAlertsAndDeadLetters();
   const bots = state.filterBotId ? state.bots.filter((b) => b.id === state.filterBotId) : state.bots;
   $("bot-list").innerHTML = bots.length
     ? bots
@@ -1527,9 +1819,25 @@ async function loadAll(quiet = false) {
     state.webhookBaseUrl = data.webhookBaseUrl || null;
     state.health = data.health || null;
     state.activity = data.activity || [];
+    state.alerts = Array.isArray(data.alerts) ? data.alerts.filter((a) => !a.state || a.state === "open") : [];
+    const deadItems = Array.isArray(data.deadLetters) ? [...data.deadLetters] : [];
+    try {
+      const uncRes = await api("outbox?status=uncertain&limit=30");
+      const seenIds = new Set(deadItems.map((it) => it.id));
+      for (const it of uncRes.items || []) {
+        if (it && it.id && !seenIds.has(it.id)) {
+          seenIds.add(it.id);
+          deadItems.push(it);
+        }
+      }
+    } catch {
+      // ignore if uncertain outbox query unavailable
+    }
+    state.deadLetters = deadItems;
 
     const overall = state.health?.overall === "healthy" ? "全部健康" : statusLabel(state.health?.overall || "healthy");
     $("health-pill").textContent = \`\${overall} · 插件内置守护\`;
+    updateAlertBadges();
     populateBotSelects();
     renderSchedules();
     renderRuns();
@@ -1597,6 +1905,10 @@ async function triggerHealthProbe(btn) {
 }
 $("btn-health").addEventListener("click", (e) => void triggerHealthProbe(e.currentTarget));
 $("btn-ops-health").addEventListener("click", (e) => void triggerHealthProbe(e.currentTarget));
+$("btn-ops-alert-badge").addEventListener("click", () => {
+  switchTab("ops");
+  $("ops-alerts-section")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+});
 
 // Schedule form interactions
 $("btn-new-schedule").addEventListener("click", () => openScheduleForm(null));
@@ -1865,7 +2177,10 @@ document.addEventListener("click", async (e) => {
     renderSchedules();
     renderWebhooks();
     if (state.tab === "memory") void loadMemoryTab();
-    if (state.tab === "ops") void loadSnapshots();
+    if (state.tab === "ops") {
+      renderOps();
+      void loadSnapshots();
+    }
     return;
   }
   if (target.dataset.cancelConfirm) {
@@ -1873,7 +2188,71 @@ document.addEventListener("click", async (e) => {
     renderSchedules();
     renderWebhooks();
     if (state.tab === "memory") void loadMemoryTab();
-    if (state.tab === "ops") void loadSnapshots();
+    if (state.tab === "ops") {
+      renderOps();
+      void loadSnapshots();
+    }
+    return;
+  }
+
+  if (target.dataset.alertAck) {
+    const id = target.dataset.alertAck;
+    target.disabled = true;
+    try {
+      await api(\`alerts/\${encodeURIComponent(id)}/ack\`, { method: "POST" });
+      showToast("已确认告警");
+      await loadAll(true);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      target.disabled = false;
+    }
+    return;
+  }
+
+  if (target.dataset.outboxReplay) {
+    const id = target.dataset.outboxReplay;
+    target.disabled = true;
+    try {
+      const res = await api(\`outbox/\${encodeURIComponent(id)}/replay\`, { method: "POST", body: "{}" });
+      showToast(res.detail || "已原路重发");
+      await loadAll(true);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      target.disabled = false;
+    }
+    return;
+  }
+
+  if (target.dataset.outboxForward) {
+    const id = target.dataset.outboxForward;
+    target.disabled = true;
+    try {
+      const res = await api(\`outbox/\${encodeURIComponent(id)}/forward\`, { method: "POST" });
+      showToast(res.detail || "已转发给主人");
+      await loadAll(true);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      target.disabled = false;
+    }
+    return;
+  }
+
+  if (target.dataset.outboxDiscardConfirm) {
+    const id = target.dataset.outboxDiscardConfirm;
+    state.confirmKey = "";
+    target.disabled = true;
+    try {
+      await api(\`outbox/\${encodeURIComponent(id)}/discard\`, { method: "POST" });
+      showToast("已丢弃死信记录");
+      await loadAll(true);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      target.disabled = false;
+    }
     return;
   }
 

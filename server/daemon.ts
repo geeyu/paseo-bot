@@ -15,9 +15,20 @@ import type { PaseoApi } from "./paseo-types.ts";
  * copy can be resolved the connection fails loudly instead of speaking a
  * stale protocol. */
 
+export interface DaemonLockInfo {
+  pid: number;
+  endpoint: string;
+  listen?: string;
+  ownerEndpoint?: string;
+  serverId: string | null;
+}
+
 export interface DaemonConnection {
   api: PaseoApi;
   serverId: string | null;
+  pid: number;
+  endpoint: string;
+  isStale(): Promise<boolean>;
   close(): Promise<void>;
 }
 
@@ -111,39 +122,52 @@ async function packageVersion(file: string, name: string): Promise<string | null
   return null;
 }
 
-export async function connectLocalDaemon(home: string): Promise<DaemonConnection> {
-  const lock: { pid?: number; listen?: string; serverId?: string; ownerEndpoint?: string } = JSON.parse(
+/** Read and normalize local Paseo daemon lock metadata from `<home>/paseo.pid`. */
+export async function readDaemonLock(home: string): Promise<DaemonLockInfo> {
+  const raw: { pid?: number; listen?: string; serverId?: string; ownerEndpoint?: string } = JSON.parse(
     await readFile(join(home, "paseo.pid"), "utf8"),
   );
-  if (!Number.isSafeInteger(lock.pid) || (typeof lock.listen !== "string" && typeof lock.ownerEndpoint !== "string")) {
+  const ownerEndpoint =
+    typeof raw.ownerEndpoint === "string" && raw.ownerEndpoint.trim() ? raw.ownerEndpoint.trim() : undefined;
+  const listen = typeof raw.listen === "string" && raw.listen.trim() ? raw.listen.trim() : undefined;
+  if (!Number.isSafeInteger(raw.pid) || (!ownerEndpoint && !listen)) {
     throw new Error("等待本地 Paseo daemon 监听信息");
   }
+  const endpoint = ownerEndpoint
+    ? ownerEndpoint.startsWith("unix://")
+      ? ownerEndpoint
+      : `unix://${ownerEndpoint}`
+    : listen!;
+  return {
+    pid: raw.pid!,
+    endpoint,
+    ...(listen ? { listen } : {}),
+    ...(ownerEndpoint ? { ownerEndpoint } : {}),
+    serverId: typeof raw.serverId === "string" && raw.serverId.trim() ? raw.serverId : null,
+  };
+}
+
+export async function connectLocalDaemon(home: string): Promise<DaemonConnection> {
+  const lock = await readDaemonLock(home);
   const { nodeEntry, rootEntry, version } = await resolveHostClient(await installAnchors());
   // Runtime paths: the bundler leaves them alone and Node loads the daemon's
   // own copy with its own dependencies.
   const host = (await import(pathToFileURL(nodeEntry).href)) as HostClientModule;
   const apiModule = (await import(pathToFileURL(rootEntry).href)) as HostApiModule;
-  const connectionTarget =
-    typeof lock.ownerEndpoint === "string" && lock.ownerEndpoint.trim()
-      ? lock.ownerEndpoint.startsWith("unix://")
-        ? lock.ownerEndpoint
-        : `unix://${lock.ownerEndpoint}`
-      : lock.listen!;
+  const connectionTarget = lock.endpoint;
   const client = host.createHostClient(connectionTarget, {
     clientId: "paseo-bot",
     clientType: "cli",
     appVersion: version ?? "0.0.0",
     connectTimeoutMs: 8000,
-    ...(typeof lock.ownerEndpoint === "string" && lock.ownerEndpoint.trim()
+    ...(lock.ownerEndpoint
       ? {}
       : {
           localCredential: async () => {
             // Re-read before every reconnect: a restarted daemon invalidates the old
             // credential, and a different instance must not be joined.
-            const current: { pid?: number; listen?: string } = JSON.parse(
-              await readFile(join(home, "paseo.pid"), "utf8"),
-            );
-            if (current.pid !== lock.pid || current.listen !== lock.listen) {
+            const current = await readDaemonLock(home);
+            if (current.pid !== lock.pid || current.endpoint !== lock.endpoint || current.listen !== lock.listen) {
               throw new Error("本地 daemon 实例已更换");
             }
             try {
@@ -165,7 +189,22 @@ export async function connectLocalDaemon(home: string): Promise<DaemonConnection
   }
   return {
     api: apiModule.createPaseoApi(client),
-    serverId: lock.serverId ?? null,
+    serverId: lock.serverId,
+    pid: lock.pid,
+    endpoint: connectionTarget,
+    isStale: async () => {
+      try {
+        const current = await readDaemonLock(home);
+        return (
+          current.pid !== lock.pid ||
+          current.endpoint !== lock.endpoint ||
+          (current.ownerEndpoint ?? "") !== (lock.ownerEndpoint ?? "") ||
+          (current.listen ?? "") !== (lock.listen ?? "")
+        );
+      } catch {
+        return true;
+      }
+    },
     close: async () => {
       await client.close();
     },

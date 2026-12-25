@@ -12,9 +12,15 @@ import type { AdapterContext } from "../../server/channels/types.ts";
 import { loadPackage } from "../../server/channels/runtime-loader.ts";
 import { aesDecrypt } from "../../server/channels/yach/aes.ts";
 import {
+  classifyDeliveryError,
+  isGroupTarget,
+  normalizeChannelTarget,
+} from "../../server/channels/errors.ts";
+import {
   DEFAULT_YACH_BASE_URL,
   resolveYachTarget,
   YachApiClient,
+  YachApiError,
   type CosUploadParams,
   type FetchLike,
 } from "../../server/channels/yach/api.ts";
@@ -24,6 +30,7 @@ import {
   buildYachActionCardPayload,
   buildYachLinkPayload,
   buildYachSscardPayload,
+  clampText,
   computeYachStreamTail,
   extractMarkdownImages,
   findPendingImageTokenStart,
@@ -36,6 +43,7 @@ import {
   DEFAULT_YACH_TYPING_EXPRESSION,
   definition,
   isYachMessageExpired,
+  loadVendoredSdkSandboxed,
   stripYachBotMention,
   type TalMsgChannelLike,
   type TalMsgClientConstructorLike,
@@ -736,7 +744,10 @@ test("Yach cards 工具：sscard / action_card 构建、yach:// 链接封装与�
   assert.equal(linkCard.msgtype, "link");
   assert.equal(linkCard.link.title, "每日数据汇总");
   assert.equal(linkCard.link.pic_url, "https://cdn.example.com/cover.png");
-  assert.equal(linkCard.link.message_url, "https://report.example.com/report/demo");
+  assert.equal(
+    linkCard.link.message_url,
+    toYachWebviewUrl("https://report.example.com/report/demo", { pcSlide: true }),
+  );
   assert.ok(linkCard.link.text.includes("UV：488"));
 
   // computeYachStreamTail：单段 / 多工具段 / 已完整推送 / 分叉兜底
@@ -990,7 +1001,7 @@ test("prepareOutboundImages 与 findPendingImageTokenStart：托管本地图片�
   assert.equal(res.text.includes("<img"), false);
 });
 
-test("YachAdapter.updateCard 仅对私聊调用 /normal/message/sscard/update 并发送合规 sscard", async () => {
+test("YachAdapter.updateCard 私聊调用 /normal/message/sscard/update，群聊发送简洁文本状态回执", async () => {
   const calls: Array<{ url: string; method: string; body: string | null }> = [];
   const fetchImpl = makeDefaultFetch(calls, {
     onCall: (url) => {
@@ -1003,23 +1014,31 @@ test("YachAdapter.updateCard 仅对私聊调用 /normal/message/sscard/update �
 
   await withAdapter({ fetchImpl }, async ({ adapter }) => {
     await adapter.start();
-    await adapter.updateCard!("100000000000000017", "user:u1", "已批准执行", {
+    await adapter.updateCard!("100000000000000017", "user:user_demo_1", "已批准执行", {
       kind: "notice",
       title: "✅ 已批准执行",
     });
-    // 群聊暂不支持 update，静默跳过不发起 HTTP 请求
-    await adapter.updateCard!("100000000000000018", "group:g1", "群聊跳过", {
+    // 群聊不支持原地更新 sscard，但必须发送简洁文本状态回执确保操作有反馈
+    await adapter.updateCard!("100000000000000018", "group:group_demo_1", "审批已通过", {
       kind: "notice",
-      title: "✅ 已确认",
+      title: "已确认审批",
     });
     const updates = calls.filter((c) => c.url.includes("/normal/message/sscard/update"));
     assert.equal(updates.length, 1);
     const params = new URLSearchParams(updates[0]!.body!);
     assert.equal(params.get("msg_id"), "100000000000000017");
-    assert.equal(params.get("to_id"), "u1");
+    assert.equal(params.get("to_id"), "user_demo_1");
     assert.equal(params.get("conversation_type"), "1");
     const msg = JSON.parse(params.get("message")!) as { msgtype: string };
     assert.equal(msg.msgtype, "sscard");
+
+    const groupSends = calls.filter((c) => c.url.includes("/group/robot/message/send"));
+    assert.equal(groupSends.length, 1);
+    const groupParams = new URLSearchParams(groupSends[0]!.body!);
+    assert.equal(groupParams.get("group_id"), "group_demo_1");
+    const groupMsg = JSON.parse(groupParams.get("message")!) as { msgtype: string; text?: { content: string } };
+    assert.equal(groupMsg.msgtype, "text");
+    assert.equal(groupMsg.text?.content, "✅ 已确认审批");
   });
 });
 
@@ -1093,7 +1112,10 @@ test("YachAdapter 卡片路由按形态优先使用原生 action_card / link，�
     ) as { msgtype: string; link?: { pic_url: string; message_url: string } };
     assert.equal(send2.msgtype, "link");
     assert.equal(send2.link?.pic_url, "https://gateway.example.com/p/paseo-bot/media/a1.png");
-    assert.equal(send2.link?.message_url, "https://gateway.example.com/report/demo");
+    assert.equal(
+      send2.link?.message_url,
+      toYachWebviewUrl("https://gateway.example.com/report/demo", { pcSlide: true }),
+    );
 
     // 3. 带交互回调按钮（HITL）的卡片必须走 sscard
     await adapter.sendText({
@@ -1271,4 +1293,631 @@ test("YachAdapter 入站引用图片消息（replyMsgType=image）自动下载�
     assert.equal(msg.media?.[0]?.kind, "image");
     assert.deepEqual(await readFile(msg.media![0]!.path), pngBytes);
   });
+});
+
+// ------------------------------------------------------------------ 统一错误分类器与幂等目标地址归一化
+
+test("normalizeChannelTarget 与 isGroupTarget：四渠道全量规则与严格幂等性", () => {
+  const cases: Array<[string, string | null | undefined, string | null]> = [
+    // 空值、playground、残缺裸前缀
+    ["yach", "", null],
+    ["yach", "   ", null],
+    ["yach", null, null],
+    ["yach", undefined, null],
+    ["yach", "playground:main", null],
+    ["yach", "user", null],
+    ["yach", "group", null],
+    ["yach", "c2c", null],
+    ["yach", "dm", null],
+    ["yach", "user:", null],
+    ["yach", "group:", null],
+    ["yach", "c2c:", null],
+    ["yach", "dm:", null],
+    ["yach", "group:group:", null],
+    ["yach", "dm:user:", null],
+
+    // yach：group:group:<id> → group:<id> 且绝不二次剥离 group:
+    ["yach", "group:group:group_demo_1", "group:group_demo_1"],
+    ["yach", "group:group:group_demo_1:thread_9", "group:group_demo_1"],
+    ["yach", "group:group_demo_1", "group:group_demo_1"],
+    ["yach", "group:group_demo_1:extra", "group:group_demo_1"],
+    ["yach", "dm:user:user_demo_1", "user:user_demo_1"],
+    ["yach", "dm:user:user_demo_1:thread_2", "user:user_demo_1"],
+    ["yach", "user:user_demo_1", "user:user_demo_1"],
+    ["yach", "dm:user_demo_1", "user:user_demo_1"],
+    ["yach", "user_demo_plain", "user_demo_plain"],
+
+    // qq
+    ["qq", "group:group:qq_grp_1", "group:qq_grp_1"],
+    ["qq", "group:group:qq_grp_1:sub", "group:qq_grp_1"],
+    ["qq", "group:qq_grp_1", "group:qq_grp_1"],
+    ["qq", "dm:c2c:qq_user_1", "c2c:qq_user_1"],
+    ["qq", "dm:c2c:qq_user_1:sub", "c2c:qq_user_1"],
+    ["qq", "c2c:qq_user_1", "c2c:qq_user_1"],
+    ["qq", "dm:qq_openid_1", "qq_openid_1"],
+    ["qq", "qq_openid_1", "qq_openid_1"],
+
+    // feishu（剥外层 dm:/group: 与 :omt_ 话题后缀）
+    ["feishu", "group:oc_demo_1:omt_123", "oc_demo_1"],
+    ["feishu", "dm:ou_demo_1:omt_456", "ou_demo_1"],
+    ["feishu", "oc_demo_1:omt_123", "oc_demo_1"],
+    ["feishu", "group:oc_demo_1", "oc_demo_1"],
+    ["feishu", "dm:ou_demo_1", "ou_demo_1"],
+    ["feishu", "oc_demo_1", "oc_demo_1"],
+
+    // weixin
+    ["weixin", "dm:wx_user_demo_1@im.wechat", "wx_user_demo_1@im.wechat"],
+    ["weixin", "group:wx_grp_demo_1@chatroom", "wx_grp_demo_1@chatroom"],
+    ["weixin", "wx_user_demo_1@im.wechat", "wx_user_demo_1@im.wechat"],
+
+    // internal / 其他
+    ["internal", "group:group:space_grp_1", "group:space_grp_1"],
+    ["internal", "dm:user:space_u_1", "user:space_u_1"],
+    ["internal", "dm:c2c:space_c_1", "c2c:space_c_1"],
+    ["internal", "dm:space_plain_1", "space_plain_1"],
+    ["internal", "group:space_grp_1", "group:space_grp_1"],
+  ];
+
+  for (const [channel, input, expected] of cases) {
+    const first = normalizeChannelTarget(channel, input);
+    assert.equal(first, expected, `normalizeChannelTarget(${channel}, ${String(input)})`);
+    // 严格幂等性断言：f(f(x)) === f(x)
+    const second = normalizeChannelTarget(channel, first);
+    assert.equal(second, first, `idempotency failed for (${channel}, ${String(input)} -> ${String(first)})`);
+  }
+
+  assert.equal(isGroupTarget("yach", "group:group_demo_1"), true);
+  assert.equal(isGroupTarget("yach", "user:user_demo_1"), false);
+  assert.equal(isGroupTarget("qq", "group:qq_grp_1"), true);
+  assert.equal(isGroupTarget("qq", "c2c:qq_user_1"), false);
+  assert.equal(isGroupTarget("feishu", "group:oc_demo_1"), true);
+  assert.equal(isGroupTarget("feishu", "oc_demo_1"), false);
+});
+
+test("classifyDeliveryError：覆盖 Yach/Weixin/QQ/Feishu/通用错误分类", () => {
+  // Yach
+  const y50001 = classifyDeliveryError(
+    "yach",
+    new YachApiError("知音楼发送消息失败（code=50001: user not found）", {
+      endpoint: "/v1/single/message/send",
+      code: 50001,
+      httpStatus: 200,
+    }),
+  );
+  assert.equal(y50001.errorClass, "PERMANENT");
+  assert.equal(y50001.code, "50001");
+  assert.ok(y50001.playbookHint.includes("群"));
+
+  assert.equal(
+    classifyDeliveryError(
+      "yach",
+      new YachApiError("知音楼发送消息失败（code=50002: group not found）", {
+        endpoint: "/group/robot/message/send",
+        code: 50002,
+      }),
+    ).errorClass,
+    "PERMANENT",
+  );
+  assert.equal(
+    classifyDeliveryError(
+      "yach",
+      new YachApiError("知音楼发送消息失败（code=10003: invalid card）", {
+        endpoint: "/v1/single/message/send",
+        code: 10003,
+      }),
+    ).errorClass,
+    "FORMAT_UNSUPPORTED",
+  );
+  assert.equal(
+    classifyDeliveryError(
+      "yach",
+      new YachApiError("知音楼发送消息失败（code=20007: 拉取用户信息失败）", {
+        endpoint: "/group/robot/message/send",
+        code: 20007,
+      }),
+    ).errorClass,
+    "FORMAT_UNSUPPORTED",
+  );
+  assert.equal(
+    classifyDeliveryError(
+      "yach",
+      new YachApiError("知音楼获取上传凭证失败（code=170012: 应用无权限）", {
+        endpoint: "/open/sts/get",
+        code: 170012,
+      }),
+    ).errorClass,
+    "PERMANENT",
+  );
+  assert.equal(
+    classifyDeliveryError(
+      "yach",
+      new YachApiError("知音楼发送消息失败（code=40001: invalid access_token）", {
+        endpoint: "/v1/single/message/send",
+        code: 40001,
+      }),
+    ).errorClass,
+    "AUTH_REFRESHABLE",
+  );
+  assert.equal(
+    classifyDeliveryError("yach", new Error("access_token 已过期，请重新获取")).errorClass,
+    "AUTH_REFRESHABLE",
+  );
+
+  const y429 = classifyDeliveryError(
+    "yach",
+    new YachApiError("知音楼接口 /v1/single/message/send 返回 HTTP 429", {
+      endpoint: "/v1/single/message/send",
+      httpStatus: 429,
+      retryAfterMs: 2500,
+    }),
+  );
+  assert.equal(y429.errorClass, "TRANSIENT");
+  assert.equal(y429.retryAfterMs, 2500);
+
+  assert.equal(
+    classifyDeliveryError(
+      "yach",
+      new YachApiError("知音楼接口 /v1/single/message/send 返回 HTTP 503", {
+        endpoint: "/v1/single/message/send",
+        httpStatus: 503,
+      }),
+    ).errorClass,
+    "TRANSIENT",
+  );
+  assert.equal(
+    classifyDeliveryError("yach", new UserFacingError("无法连接知音楼 OAPI（/v1/single/message/send）：fetch failed")).errorClass,
+    "TRANSIENT",
+  );
+  assert.equal(
+    classifyDeliveryError(
+      "yach",
+      new YachApiError("知音楼接口 /v1/single/message/send 返回 HTTP 403", {
+        endpoint: "/v1/single/message/send",
+        httpStatus: 403,
+      }),
+    ).errorClass,
+    "PERMANENT",
+  );
+
+  // Weixin
+  const wxStale = classifyDeliveryError("weixin", Object.assign(new Error("微信凭据已失效，请重新扫码配对"), { code: "stale-token", providerCode: "-14" }));
+  assert.equal(wxStale.errorClass, "PERMANENT");
+  assert.ok(wxStale.playbookHint.includes("重新扫码"));
+
+  const wxWin = classifyDeliveryError("weixin", Object.assign(new Error("微信服务拒绝了回复消息。"), { code: "send-rejected" }));
+  assert.equal(wxWin.errorClass, "PERMANENT");
+  assert.ok(wxWin.playbookHint.includes("24 小时"));
+
+  assert.equal(
+    classifyDeliveryError("weixin", Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:443"), { code: "ECONNREFUSED" })).errorClass,
+    "TRANSIENT",
+  );
+  assert.equal(
+    classifyDeliveryError("weixin", Object.assign(new Error("微信服务请求超时。"), { code: "timeout" })).errorClass,
+    "AMBIGUOUS",
+  );
+
+  // QQ
+  assert.equal(classifyDeliveryError("qq", new Error("msg_id 过期，被动回复超次")).errorClass, "PERMANENT");
+  assert.equal(classifyDeliveryError("qq", new Error("code=50002 rate limit")).errorClass, "TRANSIENT");
+
+  // Feishu
+  assert.equal(classifyDeliveryError("feishu", new Error("code=230099 message too long")).errorClass, "FORMAT_UNSUPPORTED");
+  assert.equal(classifyDeliveryError("feishu", new Error("invalid receive_id")).errorClass, "PERMANENT");
+  assert.equal(classifyDeliveryError("feishu", new Error("HTTP 502 bad gateway")).errorClass, "TRANSIENT");
+
+  // 通用
+  assert.equal(classifyDeliveryError("internal", new Error("channel_not_ready: 尚未启动")).errorClass, "TRANSIENT");
+});
+
+// ------------------------------------------------------------------ Yach 协议加固测试
+
+test("YachAdapter 50001 零降级短路：富卡片/markdown/图片/updateCard/streamStart 仅发 1 次即抛出", async () => {
+  const calls: Array<{ url: string; method: string; body: string | null }> = [];
+  const fetchImpl = makeDefaultFetch(calls, {
+    onCall: (url) => {
+      if (url.includes("/v1/single/message/send")) {
+        return jsonResponse({ code: 50001, msg: "user not exist" });
+      }
+      if (url.includes("/normal/message/sscard/update")) {
+        return jsonResponse({ code: 50001, msg: "user not exist" });
+      }
+      if (url.includes("/openapi/v2/msg_card/create")) {
+        return jsonResponse({ code: 50001, msg: "user not exist" });
+      }
+      return null;
+    },
+  });
+
+  await withAdapter({ fetchImpl }, async ({ adapter }) => {
+    await adapter.start();
+
+    // 1. 富卡片发送遇 50001 严禁降级 4 次，必须只调用 1 次发送接口！
+    const beforeCard = calls.filter((c) => c.url.includes("/v1/single/message/send")).length;
+    await assert.rejects(
+      () =>
+        adapter.sendText({
+          chatId: "user:user_demo_missing",
+          text: "定时任务提醒",
+          card: { kind: "reminder", title: "站会提醒", actionUrl: "https://example.com/demo" },
+        }),
+      (err) => err instanceof YachApiError && err.code === 50001,
+    );
+    assert.equal(calls.filter((c) => c.url.includes("/v1/single/message/send")).length - beforeCard, 1);
+
+    // 2. markdown 发送遇 50001 严禁回退 text
+    const beforeMd = calls.filter((c) => c.url.includes("/v1/single/message/send")).length;
+    await assert.rejects(
+      () => adapter.sendText({ chatId: "user:user_demo_missing", text: "**hello**" }),
+      (err) => err instanceof YachApiError && err.code === 50001,
+    );
+    assert.equal(calls.filter((c) => c.url.includes("/v1/single/message/send")).length - beforeMd, 1);
+
+    // 3. sendMedia 外链图遇 50001 严禁降级封面卡
+    const beforeMedia = calls.filter((c) => c.url.includes("/v1/single/message/send")).length;
+    await assert.rejects(
+      () =>
+        adapter.sendMedia!({
+          chatId: "user:user_demo_missing",
+          kind: "image",
+          path: "",
+          url: "https://gateway.example.com/p/paseo-bot/media/demo.png",
+        }),
+      (err) => err instanceof YachApiError && err.code === 50001,
+    );
+    assert.equal(calls.filter((c) => c.url.includes("/v1/single/message/send")).length - beforeMedia, 1);
+
+    // 4. updateCard 遇 50001 严禁补发回执卡
+    const beforeUpdateSend = calls.filter((c) => c.url.includes("/v1/single/message/send")).length;
+    await assert.rejects(
+      () =>
+        adapter.updateCard!("100000000000000017", "user:user_demo_missing", "已处理", {
+          kind: "notice",
+          title: "✅ 已处理",
+        }),
+      (err) => err instanceof YachApiError && err.code === 50001,
+    );
+    assert.equal(calls.filter((c) => c.url.includes("/v1/single/message/send")).length, beforeUpdateSend);
+
+    // 5. streamStart 遇 PERMANENT（50001）直接抛出，不再静默标 broken 空转
+    await assert.rejects(
+      () => adapter.streamStart!("user:user_demo_missing"),
+      (err) => err instanceof YachApiError && err.code === 50001,
+    );
+  });
+});
+
+test("YachApiClient：Token 提前失效自动强刷重试 1 次、相对过期时间兼容与 64 位 msgId 保真", async () => {
+  let now = 1_700_000_000_000;
+  let tokenSeq = 0;
+  const sendTokens: string[] = [];
+
+  const api = new YachApiClient({
+    appKey: APP_KEY,
+    appSecret: APP_SECRET,
+    now: () => now,
+    fetchImpl: async (url) => {
+      if (url.includes("/gettoken")) {
+        tokenSeq += 1;
+        // 返回相对秒数 7200（< 1_000_000_000）
+        return jsonResponse({ code: 200, obj: { access_token: `tok-${tokenSeq}`, expired_time: 7200 } });
+      }
+      if (url.includes("/v1/single/message/send")) {
+        const parsed = new URL(url);
+        const tok = parsed.searchParams.get("access_token") ?? "";
+        sendTokens.push(tok);
+        if (tok === "tok-1") {
+          return jsonResponse({ code: 40001, msg: "invalid access_token" });
+        }
+        // 返回超出 Number.MAX_SAFE_INTEGER 的 64 位整数 msgId
+        return new Response('{"code":200,"msg":"","obj":{"msgId":100000000000000019}}', {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return jsonResponse({ code: 404, msg: "not found" }, 404);
+    },
+  });
+
+  // 相对过期时间 7200s 应正确缓存（60 分钟内无需重复拉取）
+  assert.equal(await api.getAccessToken(), "tok-1");
+  now += 60 * 60_000;
+  assert.equal(await api.getAccessToken(), "tok-1");
+  assert.equal(tokenSeq, 1);
+
+  // 服务端提前使 tok-1 失效（40001）→ 清缓存强刷 tok-2 并原地重试 1 次成功
+  const msgId = await api.sendMessage({
+    toId: "user_demo_1",
+    conversationType: "1",
+    payload: { msgtype: "text", text: { content: "hi" } },
+  });
+  assert.equal(tokenSeq, 2);
+  assert.deepEqual(sendTokens, ["tok-1", "tok-2"]);
+  assert.equal(msgId, "100000000000000019");
+});
+
+test("clampText 与 toYachWebviewUrl：Emoji 码点安全截断、yach:// 补齐 pc_slide 与超长 URL 省略 browser_url", () => {
+  const loneSurrogateRe = /(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]|[\uD800-\uDBFF](?:$|[^\uDC00-\uDFFF])/;
+  const samples = [
+    "🗓️⏰🚨🎨日报通知测试超长标题内容",
+    "aaaaaaa🎨🚨🗓️⏰测试截断边界",
+    "🎨".repeat(25),
+    "前缀🗓️后缀",
+  ];
+  for (const sample of samples) {
+    for (const maxChars of [1, 2, 5, 8, 9, 10, 12]) {
+      const clamped = clampText(sample, maxChars);
+      assert.equal(clamped.isWellFormed(), true, `isWellFormed failed for sample=${sample} max=${maxChars}`);
+      assert.equal(loneSurrogateRe.test(clamped), false, `lone surrogate detected for sample=${sample} max=${maxChars}`);
+      assert.ok(Array.from(clamped).length <= maxChars);
+      assert.equal(JSON.parse(JSON.stringify({ t: clamped })).t, clamped);
+    }
+  }
+
+  // yach:// 显式要求 pcSlide 时补齐 pc_slide=true，已有则不重复追加
+  assert.equal(
+    toYachWebviewUrl("yach://yach.zhiyinlou.com/session/webview?url=https%3A%2F%2Fexample.com", { pcSlide: true }),
+    "yach://yach.zhiyinlou.com/session/webview?url=https%3A%2F%2Fexample.com&pc_slide=true",
+  );
+  assert.equal(
+    toYachWebviewUrl("yach://already/wrapped", { pcSlide: true }),
+    "yach://already/wrapped?pc_slide=true",
+  );
+  assert.equal(
+    toYachWebviewUrl("yach://yach.zhiyinlou.com/session/webview?url=x&pc_slide=false", { pcSlide: true }),
+    "yach://yach.zhiyinlou.com/session/webview?url=x&pc_slide=false",
+  );
+
+  // 超长 URL 附加 browser_url 会超过 1800 字符时，省略重复 browser_url
+  const longUrl = `https://report.example.com/view?token=${"a".repeat(950)}`;
+  const wrappedLong = toYachWebviewUrl(longUrl, { pcSlide: true, browserUrl: true });
+  assert.ok(wrappedLong.includes("pc_slide=true"));
+  assert.equal(wrappedLong.includes("browser_url="), false);
+  assert.ok(wrappedLong.length <= 1800);
+});
+
+test("NET_STATUS_DISCONNECTED 立即触发 onError、断流仅补尾段不复读、COS 拒绝 30 分钟 TTL 与 replyToId 精确匹配", async () => {
+  let now = 1_700_000_000_000;
+  const calls: Array<{ url: string; method: string; body: string | null }> = [];
+  let pushCallCount = 0;
+  let cosCalls = 0;
+  let cosDeny = true;
+
+  const fetchImpl = makeDefaultFetch(calls, {
+    onCall: (url) => {
+      if (url.includes("/openapi/v2/msg_content/push")) {
+        pushCallCount += 1;
+        if (pushCallCount === 2) {
+          return jsonResponse({ code: 500, msg: "stream push failed mid-way" });
+        }
+      }
+      if (url.includes("/open/sts/get")) {
+        cosCalls += 1;
+        if (cosDeny) {
+          return jsonResponse({ code: 170012, msg: "应用无权限访问当前接口" });
+        }
+      }
+      return null;
+    },
+  });
+
+  const cosUploads: CosUploadParams[] = [];
+  await withAdapter(
+    {
+      fetchImpl,
+      cosUploadImpl: async (params) => {
+        cosUploads.push(params);
+      },
+      now: () => now,
+      reconnectBaseMs: 20,
+    },
+    async ({ adapter, channel, errors, messages, root }) => {
+    await adapter.start();
+
+    // 1. NET_STATUS_DISCONNECTED 必须立刻触发 ctx.onError 消除假在线
+    channel.emit("netStatusChange", { netStatus: 1 });
+    assert.ok(errors.some((e) => e.message.includes("长连接已断开")));
+
+    // 2. 流式中途断流后，streamFinish 仅补发未推尾段，避免全文复读
+    const { streamId } = await adapter.streamStart!("user:user_demo_1");
+    await adapter.streamContent!(streamId, "前半段内容", "前半段内容");
+    // 第 2 次推送失败触发 broken
+    await adapter.streamContent!(streamId, "，中间失败段", "前半段内容，中间失败段");
+    await adapter.streamFinish!(streamId, "前半段内容，后半段补齐。");
+
+    const fallbackSends = calls
+      .filter((c) => c.url.includes("/v1/single/message/send"))
+      .map((c) => JSON.parse(new URLSearchParams(c.body!).get("message")!) as { msgtype: string; markdown?: { text: string } });
+    assert.equal(fallbackSends.length, 1);
+    assert.equal(fallbackSends[0]?.markdown?.text, "，后半段补齐。");
+
+    // 3. COS 170012 缓存 30 分钟 TTL 到期后自动恢复探测
+    const imgPath = join(root, "ttl-test.png");
+    await writeFile(imgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    await adapter.sendMedia!({
+      chatId: "group:group_demo_1",
+      kind: "image",
+      path: imgPath,
+      url: "https://gateway.example.com/p/paseo-bot/media/ttl1.png",
+    });
+    assert.equal(cosCalls, 1);
+    // 10 分钟内命中缓存，不重复探测 COS
+    now += 10 * 60_000;
+    await adapter.sendMedia!({
+      chatId: "group:group_demo_1",
+      kind: "image",
+      path: imgPath,
+      url: "https://gateway.example.com/p/paseo-bot/media/ttl2.png",
+    });
+    assert.equal(cosCalls, 1);
+    // 超过 30 分钟 TTL 后自动恢复探测 COS 并成功上传
+    cosDeny = false;
+    now += 25 * 60_000;
+    await adapter.sendMedia!({
+      chatId: "group:group_demo_1",
+      kind: "image",
+      path: imgPath,
+      url: "https://gateway.example.com/p/paseo-bot/media/ttl3.png",
+    });
+    assert.equal(cosCalls, 2);
+
+    // 4. 入站元信息按 replyToId/messageId 精确匹配（多用户群聊不互相覆盖）
+    channel.emit("recvMsg", {
+      data: JSON.stringify({
+        msgtype: "text",
+        content: "@助手 消息A",
+        senderId: aesEncrypt("user_demo_a", APP_KEY),
+        conversationId: aesEncrypt("group_demo_1", APP_KEY),
+        msgId: aesEncrypt("msg-a", APP_KEY),
+        msgIdClient: "client-msg-a",
+        conversationType: "2",
+        createAt: String(now),
+      } satisfies YachReceiveMessage),
+    });
+    channel.emit("recvMsg", {
+      data: JSON.stringify({
+        msgtype: "text",
+        content: "@助手 消息B",
+        senderId: aesEncrypt("user_demo_b", APP_KEY),
+        conversationId: aesEncrypt("group_demo_1", APP_KEY),
+        msgId: aesEncrypt("msg-b", APP_KEY),
+        msgIdClient: "client-msg-b",
+        conversationType: "2",
+        createAt: String(now),
+      } satisfies YachReceiveMessage),
+    });
+    for (let i = 0; i < 30 && messages.length < 2; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    await adapter.addReaction!("msg-a", "group:group_demo_1", "[赞]");
+    const exprCall = calls.filter((c) => c.url.includes("/message/expression/add")).at(-1);
+    assert.ok(exprCall?.body);
+    const exprParams = new URLSearchParams(exprCall.body);
+    assert.equal(exprParams.get("from_userid"), "user_demo_a");
+    assert.equal(exprParams.get("msg_id"), "client-msg-a");
+  });
+});
+
+test("YachApiClient：非纯数字 yachMid / msgId / msg_id 完整保留不截断，纯 64 位整数依然保真", async () => {
+  const responses = [
+    '{"code":200,"msg":"","obj":{"yachMid":"12345abc"}}',
+    '{"code":200,"msg":"","obj":{"msgId":"2026-abc"}}',
+    '{"code":200,"msg":"","obj":{"yachMid":100000000000000027}}',
+  ];
+  let sendIdx = 0;
+  let createIdx = 0;
+  const createResponses = [
+    '{"code":200,"msg":"","obj":{"msg_id":"2026-stream-abc"}}',
+    '{"code":200,"msg":"","obj":{"msg_id":100000000000000031}}',
+  ];
+
+  const api = new YachApiClient({
+    appKey: APP_KEY,
+    appSecret: APP_SECRET,
+    fetchImpl: async (url) => {
+      if (url.includes("/gettoken")) {
+        return jsonResponse({ code: 200, obj: { access_token: "tok-id-test", expired_time: 7200 } });
+      }
+      if (url.includes("/v1/single/message/send")) {
+        const raw = responses[sendIdx++]!;
+        return new Response(raw, { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.includes("/openapi/v2/msg_card/create")) {
+        const raw = createResponses[createIdx++]!;
+        return new Response(raw, { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return jsonResponse({ code: 404, msg: "not found" }, 404);
+    },
+  });
+
+  const id1 = await api.sendMessage({
+    toId: "user_1",
+    conversationType: "1",
+    payload: { msgtype: "text", text: { content: "1" } },
+  });
+  const id2 = await api.sendMessage({
+    toId: "user_1",
+    conversationType: "1",
+    payload: { msgtype: "text", text: { content: "2" } },
+  });
+  const id3 = await api.sendMessage({
+    toId: "user_1",
+    conversationType: "1",
+    payload: { msgtype: "text", text: { content: "3" } },
+  });
+  assert.equal(id1, "12345abc");
+  assert.equal(id2, "2026-abc");
+  assert.equal(id3, "100000000000000027");
+
+  const cardId1 = await api.createStreamCard({ toId: "user_1", sessionType: "1" });
+  const cardId2 = await api.createStreamCard({ toId: "user_1", sessionType: "1" });
+  assert.equal(cardId1, "2026-stream-abc");
+  assert.equal(cardId2, "100000000000000031");
+});
+
+test("YachAdapter.streamContent：单次超长内容多分片推送中途失败时，streamFinish 仅补发未推分片不复读已推分片", async () => {
+  const calls: Array<{ url: string; method: string; body: string | null }> = [];
+  const pushedChunks: string[] = [];
+  let pushCallCount = 0;
+
+  const fetchImpl = makeDefaultFetch(calls, {
+    onCall: (url, init) => {
+      if (url.includes("/openapi/v2/msg_content/push")) {
+        pushCallCount += 1;
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as { msg_content?: string };
+        if (pushCallCount === 2) {
+          return jsonResponse({ code: 500, msg: "second chunk failed" });
+        }
+        if (parsed.msg_content) pushedChunks.push(parsed.msg_content);
+        return jsonResponse({ code: 200, msg: "" });
+      }
+      return null;
+    },
+  });
+
+  await withAdapter({ fetchImpl }, async ({ adapter }) => {
+    await adapter.start();
+
+    // 构造超过 STREAM_PUSH_CHUNK_CHARS (2000) 的单次 delta，强制触发多分片循环
+    const part1 = `${"A".repeat(1500)}\n\n`;
+    const part2 = `${"B".repeat(1500)}\n\n`;
+    const part3 = "收尾结论段。";
+    const fullText = `${part1}${part2}${part3}`;
+
+    const { streamId } = await adapter.streamStart!("user:user_demo_1");
+    // 单次 streamContent 内会拆成多片：第 1 片成功，第 2 片失败触发 broken
+    await adapter.streamContent!(streamId, `${part1}${part2}`, `${part1}${part2}`);
+    assert.equal(pushedChunks.length, 1, "应成功推送第 1 片并在第 2 片中止");
+
+    await adapter.streamFinish!(streamId, fullText);
+
+    const fallbackSends = calls
+      .filter((c) => c.url.includes("/v1/single/message/send"))
+      .map((c) => JSON.parse(new URLSearchParams(c.body!).get("message")!) as { msgtype: string; markdown?: { text: string }; text?: { content: string } });
+    assert.equal(fallbackSends.length, 1, "仅应降级补发 1 条未推尾段消息");
+    const fallbackBody = fallbackSends[0]?.markdown?.text ?? fallbackSends[0]?.text?.content ?? "";
+    assert.equal(
+      fallbackBody.includes("A".repeat(1500)),
+      false,
+      "streamFinish 绝不得复读已在第 1 片推送成功的内容",
+    );
+    assert.ok(fallbackBody.includes("B".repeat(1500)), "streamFinish 应包含失败的第 2 片内容");
+    assert.ok(fallbackBody.includes(part3), "streamFinish 应包含最终尾段");
+  });
+});
+
+test("loadVendoredSdkSandboxed：真实沙箱加载 tal-msg-sdk（Proxy ws 无只读 CONNECTING 冲突且可正常实例化）", () => {
+  const prevDir = process.env.PASEO_PLUGIN_DIR;
+  process.env.PASEO_PLUGIN_DIR = process.cwd();
+  try {
+    const SdkCtor = loadVendoredSdkSandboxed();
+    assert.ok(SdkCtor, "应成功从当前仓库加载 vendored tal-msg-sdk");
+    assert.equal(typeof SdkCtor, "function");
+    assert.equal(typeof SdkCtor.CHANNEL, "number");
+    assert.equal(typeof SdkCtor.getVersion?.(), "string");
+  } finally {
+    if (prevDir === undefined) delete process.env.PASEO_PLUGIN_DIR;
+    else process.env.PASEO_PLUGIN_DIR = prevDir;
+  }
 });

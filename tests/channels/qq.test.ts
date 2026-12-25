@@ -140,11 +140,18 @@ function makeQqMessage(overrides: Partial<QQBotInboundMessage> = {}): QQBotInbou
   return { ...base, ...overrides };
 }
 
-async function createHarness(options: { appSecret?: string; bot?: FakeQqBot; fetchImpl?: typeof fetch } = {}) {
-  const root = await mkdtemp(join(tmpdir(), "paseo-qq-test-"));
+async function createHarness(options: {
+  appSecret?: string;
+  bot?: FakeQqBot;
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+  dataDir?: string;
+} = {}) {
+  const root = options.dataDir ?? (await mkdtemp(join(tmpdir(), "paseo-qq-test-")));
   const bot = options.bot ?? new FakeQqBot();
   const inbound: NormalizedMessage[] = [];
   const errors: Error[] = [];
+  const logs: string[] = [];
   const ac = new AbortController();
 
   const config: QqConnection = {
@@ -170,12 +177,13 @@ async function createHarness(options: { appSecret?: string; bot?: FakeQqBot; fet
     onMessage: (m) => inbound.push(m),
     onGroups: () => {},
     onError: (e) => errors.push(e),
-    log: () => {},
+    log: (level, message) => logs.push(`${level}:${message}`),
   };
 
   const adapter = createAdapter(ctx, {
     createBot: async () => bot,
     fetchImpl: options.fetchImpl,
+    now: options.now,
   }) as QqAdapter;
 
   return {
@@ -183,9 +191,10 @@ async function createHarness(options: { appSecret?: string; bot?: FakeQqBot; fet
     bot,
     inbound,
     errors,
+    logs,
     ac,
     adapter,
-    cleanup: () => rm(root, { recursive: true, force: true }),
+    cleanup: () => (options.dataDir ? Promise.resolve() : rm(root, { recursive: true, force: true })),
   };
 }
 
@@ -264,6 +273,8 @@ test("qq adapter: 出站分块、图片/文件上传、仅 C2C 输入中状态�
     assert.equal(h.adapter.capabilities.uploadImage, true);
     assert.equal(h.adapter.capabilities.uploadFile, true);
     assert.equal(h.adapter.capabilities.typing, true);
+    assert.equal(h.adapter.capabilities.markdown, "plain");
+    assert.equal(h.adapter.capabilities.progress, "none");
 
     // Seed peers via inbound messages so resolveTarget remembers exact ReplyTarget
     await h.bot.emitMessage(makeQqMessage({ messageId: "m_seed_c2c" }));
@@ -330,5 +341,161 @@ test("qq adapter: testConnection 校验 token 成功/失败与 abort 清理", as
     assert.equal(bot.stopped, true);
   } finally {
     await h.cleanup();
+  }
+});
+
+test("qq adapter: 主动推送（无 replyToId）绝不携带历史 msgId", async () => {
+  let clock = 1_750_000_000_000;
+  const h = await createHarness({ now: () => clock });
+  try {
+    await h.adapter.start();
+    await h.bot.emitMessage(
+      makeQqMessage({
+        senderId: "u_openid_demo",
+        author: { id: "u_openid_demo", name: "测试用户", isBot: false },
+        messageId: "m_hist_c2c",
+        replyTarget: { scope: "c2c", targetId: "u_openid_demo", msgId: "m_hist_c2c" },
+      }),
+    );
+    await h.bot.emitMessage(
+      makeQqMessage({
+        rawEventType: "GROUP_AT_MESSAGE_CREATE",
+        kind: "group",
+        groupOpenid: "group_openid_demo",
+        messageId: "m_hist_grp",
+        replyTarget: { scope: "group", targetId: "group_openid_demo", msgId: "m_hist_grp" },
+      }),
+    );
+
+    // 主动推送（定时任务/心跳/主动发卡）不传 replyToId，必须省略 msgId
+    await h.adapter.sendText({ chatId: "u_openid_demo", text: "每日定时提醒" });
+    await h.adapter.sendText({ chatId: "group_openid_demo", text: "群定时播报" });
+    await h.adapter.sendMedia({ chatId: "group_openid_demo", kind: "file", path: "/tmp/demo.pdf", name: "demo.pdf" });
+
+    assert.equal(h.bot.sentTexts.length, 2);
+    assert.equal(h.bot.sentTexts[0]?.target.scope, "c2c");
+    assert.equal(h.bot.sentTexts[0]?.target.targetId, "u_openid_demo");
+    assert.equal(h.bot.sentTexts[0]?.target.msgId, undefined);
+    assert.equal("msgId" in h.bot.sentTexts[0]!.target, false);
+
+    assert.equal(h.bot.sentTexts[1]?.target.scope, "group");
+    assert.equal(h.bot.sentTexts[1]?.target.targetId, "group_openid_demo");
+    assert.equal(h.bot.sentTexts[1]?.target.msgId, undefined);
+    assert.equal("msgId" in h.bot.sentTexts[1]!.target, false);
+
+    assert.equal(h.bot.sentFiles[0]?.target.scope, "group");
+    assert.equal(h.bot.sentFiles[0]?.target.msgId, undefined);
+  } finally {
+    await h.adapter.stop();
+    await h.cleanup();
+  }
+});
+
+test("qq adapter: 被动回复超 55 分钟安全窗或超 4/5 次配额自动剥离 msgId 回退主动推送", async () => {
+  let clock = 1_750_000_000_000;
+  const h = await createHarness({ now: () => clock });
+  try {
+    await h.adapter.start();
+
+    // 1. C2C 被动回复配额上限 4 次，第 5 次剥离 msgId
+    await h.bot.emitMessage(
+      makeQqMessage({
+        senderId: "u_quota_demo",
+        author: { id: "u_quota_demo", name: "配额用户", isBot: false },
+        messageId: "m_c2c_quota",
+        replyTarget: { scope: "c2c", targetId: "u_quota_demo", msgId: "m_c2c_quota" },
+      }),
+    );
+    for (let i = 1; i <= 5; i += 1) {
+      await h.adapter.sendText({ chatId: "u_quota_demo", text: `第 ${i} 条`, replyToId: "m_c2c_quota" });
+    }
+    assert.deepEqual(
+      h.bot.sentTexts.slice(0, 5).map((item) => item.target.msgId),
+      ["m_c2c_quota", "m_c2c_quota", "m_c2c_quota", "m_c2c_quota", undefined],
+    );
+
+    // 2. 群聊被动回复配额上限 5 次，第 6 次剥离 msgId
+    await h.bot.emitMessage(
+      makeQqMessage({
+        rawEventType: "GROUP_AT_MESSAGE_CREATE",
+        kind: "group",
+        groupOpenid: "group_quota_demo",
+        messageId: "m_grp_quota",
+        replyTarget: { scope: "group", targetId: "group_quota_demo", msgId: "m_grp_quota" },
+      }),
+    );
+    const beforeGroup = h.bot.sentTexts.length;
+    for (let i = 1; i <= 6; i += 1) {
+      await h.adapter.sendText({ chatId: "group_quota_demo", text: `群第 ${i} 条`, replyToId: "m_grp_quota" });
+    }
+    assert.deepEqual(
+      h.bot.sentTexts.slice(beforeGroup, beforeGroup + 6).map((item) => item.target.msgId),
+      ["m_grp_quota", "m_grp_quota", "m_grp_quota", "m_grp_quota", "m_grp_quota", undefined],
+    );
+
+    // 3. 超过 55 分钟安全窗自动剥离 msgId
+    await h.bot.emitMessage(
+      makeQqMessage({
+        senderId: "u_window_demo",
+        author: { id: "u_window_demo", name: "窗口用户", isBot: false },
+        messageId: "m_window_1",
+        replyTarget: { scope: "c2c", targetId: "u_window_demo", msgId: "m_window_1" },
+      }),
+    );
+    clock += 55 * 60_000;
+    const beforeExpired = h.bot.sentTexts.length;
+    await h.adapter.sendText({ chatId: "u_window_demo", text: "超时回复", replyToId: "m_window_1" });
+    assert.equal(h.bot.sentTexts[beforeExpired]?.target.msgId, undefined);
+  } finally {
+    await h.adapter.stop();
+    await h.cleanup();
+  }
+});
+
+test("qq adapter: group:<id> 无缓存仍走群接口，并清洗纯文本 Markdown 与持久化 own 消息 ID", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-qq-persist-"));
+  try {
+    const first = await createHarness({ dataDir: dir });
+    await first.adapter.start();
+
+    // 未命中 peers 缓存时，group:<openid> 必须路由到 group 而非 c2c，且不带 msgId
+    const sent = await first.adapter.sendText({
+      chatId: "group:group_openid_demo",
+      text: [
+        "## 巡检周报",
+        "状态：**正常**，详见 [文档](https://example.com/guide) 与 `run_check`。",
+        "",
+        "```ts",
+        "const ok = true;",
+        "```",
+      ].join("\n"),
+    });
+    assert.ok(sent.messageId);
+    assert.equal(first.bot.sentTexts.length, 1);
+    assert.deepEqual(first.bot.sentTexts[0]?.target, { scope: "group", targetId: "group_openid_demo" });
+    const content = first.bot.sentTexts[0]!.content;
+    assert.ok(content.includes("【巡检周报】"));
+    assert.ok(content.includes("状态：正常"));
+    assert.ok(content.includes("文档 (https://example.com/guide)"));
+    assert.ok(content.includes("const ok = true;"));
+    assert.equal(content.includes("```"), false, "纯文本模式不应包含原始代码围栏反引号");
+    assert.equal(content.includes("**"), false, "纯文本模式不应包含原始加粗星号");
+
+    await first.adapter.stop();
+
+    // 重启后仍能识别自身发出的消息 ID
+    const second = await createHarness({ dataDir: dir });
+    await second.adapter.start();
+    assert.equal(second.adapter.isOwnMessage(sent.messageId!), true);
+    await second.bot.emitMessage(
+      makeQqMessage({
+        messageId: sent.messageId!,
+        content: "自身回声不应被再次处理",
+      }),
+    );
+    assert.equal(second.inbound.length, 0);
+    await second.adapter.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

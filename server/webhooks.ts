@@ -186,10 +186,20 @@ export class WebhookManager {
         });
         if (legacy?.webhooks.length) {
           this.entries = legacy.webhooks;
-          await this.chain.run(() => this.persistUnlocked());
+          await this.chain.run(async () => {
+            for (const entry of this.entries) {
+              this.db!.upsertWebhookRaw({
+                id: entry.id,
+                connectionId: entry.connectionId,
+                json: JSON.stringify(entry),
+                updatedAt: entry.updatedAt,
+              });
+            }
+          });
           this.log("info", `已从旧版 webhooks.json 自动导入 ${this.entries.length} 条 Webhook 到 SQLite`);
         } else {
           this.entries = [];
+          this.db.setMeta("webhooks_migrated", "1");
         }
       } else {
         this.entries = parsed;
@@ -244,7 +254,7 @@ export class WebhookManager {
       const idx = this.entries.findIndex((e) => e.id === saved.id);
       if (idx >= 0) this.entries[idx] = saved;
       else this.entries.push(saved);
-      await this.persistUnlocked();
+      await this.persistUpsertUnlocked(saved);
     });
 
     return { webhook: saved, ...(rawToken ? { rawToken } : {}) };
@@ -256,17 +266,31 @@ export class WebhookManager {
       const before = this.entries.length;
       this.entries = this.entries.filter((e) => e.id !== id);
       removed = this.entries.length !== before;
-      if (removed) await this.persistUnlocked();
+      if (removed) {
+        if (this.db) {
+          this.db.deleteWebhookRaw(id);
+        } else {
+          await atomicWrite(this.path, { version: 1, webhooks: this.entries });
+        }
+      }
     });
     return removed;
   }
 
-  async deleteByConnection(connectionId: string): Promise<void> {
+  async removeForConnection(connectionId: string): Promise<void> {
     await this.chain.run(async () => {
       const before = this.entries.length;
       this.entries = this.entries.filter((e) => e.connectionId !== connectionId);
-      if (this.entries.length !== before) await this.persistUnlocked();
+      if (this.db) {
+        this.db.deleteWebhooksForConnection(connectionId);
+      } else if (this.entries.length !== before) {
+        await atomicWrite(this.path, { version: 1, webhooks: this.entries });
+      }
     });
+  }
+
+  async deleteByConnection(connectionId: string): Promise<void> {
+    await this.removeForConnection(connectionId);
   }
 
   /** Verify incoming HTTP bearer/header token and trigger alert triage with rate-limit & dedup guards. */
@@ -371,20 +395,18 @@ export class WebhookManager {
       target.lastTriggeredAt = new Date().toISOString();
       target.lastStatus = status;
       target.lastSummary = summary.slice(0, 480);
-      await this.persistUnlocked();
+      await this.persistUpsertUnlocked(target);
     });
   }
 
-  private async persistUnlocked(): Promise<void> {
+  private async persistUpsertUnlocked(entry: WebhookEntry): Promise<void> {
     if (this.db) {
-      this.db.replaceWebhooksRaw(
-        this.entries.map((entry) => ({
-          id: entry.id,
-          connectionId: entry.connectionId,
-          json: JSON.stringify(entry),
-          updatedAt: entry.updatedAt,
-        })),
-      );
+      this.db.upsertWebhookRaw({
+        id: entry.id,
+        connectionId: entry.connectionId,
+        json: JSON.stringify(entry),
+        updatedAt: entry.updatedAt,
+      });
       return;
     }
     await atomicWrite(this.path, { version: 1, webhooks: this.entries });

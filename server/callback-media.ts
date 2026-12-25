@@ -7,10 +7,11 @@
  * report metadata atomically via `WriteChain`.
  */
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import type { ServerResponse } from "node:http";
 import { basename, extname, join } from "node:path";
+import { LRUCache } from "lru-cache";
 import { atomicWrite, WriteChain } from "./files.ts";
 import {
   renderGalleryExpiredHtml,
@@ -24,10 +25,11 @@ import type {
   PublishedMedia,
   PublishedReport,
 } from "./media/publisher-types.ts";
-import { buildZipBuffer, sanitizeZipEntryName } from "./zip.ts";
+import { createZipBufferAsync, sanitizeZipEntryName } from "./zip.ts";
 
 export const DEFAULT_MEDIA_TTL_MS = 7 * 24 * 60 * 60_000;
 export const DATA_IMAGE_URI_RE = /^data:image\/(png|jpe?g|webp|gif|bmp);base64,([A-Za-z0-9+/=\s]+)$/i;
+export const BUILT_IN_REPORT_URL_RE = /https?:\/\/[^\s)>"'\]`]+\/(?:report|s)\/[A-Za-z0-9_-]+/;
 
 const MAX_MEDIA_BYTES = 15 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
@@ -141,9 +143,9 @@ export class CallbackMediaStore {
   readonly #mediaTtlMs: number;
   readonly #now: () => number;
   readonly #getPublicBaseUrl: () => string | null;
-  readonly #publishedFileCache = new Map<string, PublishedMedia>();
-  readonly #reports = new Map<string, StoredReportMeta>();
-  readonly #galleryBundles = new Map<string, GalleryBundleRecord>();
+  readonly #publishedFileCache = new LRUCache<string, PublishedMedia>({ max: MAX_PUBLISHED_CACHE });
+  readonly #reports: LRUCache<string, StoredReportMeta>;
+  readonly #galleryBundles = new LRUCache<string, GalleryBundleRecord>({ max: MAX_GALLERY_BUNDLES });
   readonly #persistChain = new WriteChain();
 
   constructor(options: CallbackMediaStoreOptions) {
@@ -151,6 +153,14 @@ export class CallbackMediaStore {
     this.#mediaTtlMs = options.mediaTtlMs ?? DEFAULT_MEDIA_TTL_MS;
     this.#now = options.now ?? (() => Date.now());
     this.#getPublicBaseUrl = options.getPublicBaseUrl;
+    this.#reports = new LRUCache<string, StoredReportMeta>({
+      max: MAX_REPORTS,
+      dispose: (old, _key, reason) => {
+        if (reason === "evict") {
+          void unlink(join(this.#mediaDir, "reports", old.filename)).catch(() => {});
+        }
+      },
+    });
   }
 
   get ttlMs(): number {
@@ -252,10 +262,6 @@ export class CallbackMediaStore {
     }
     const published = await this.#storeMediaBuffer(bytes, ext, contentType);
     if (published) {
-      if (this.#publishedFileCache.size >= MAX_PUBLISHED_CACHE) {
-        const oldestKey = this.#publishedFileCache.keys().next().value;
-        if (oldestKey) this.#publishedFileCache.delete(oldestKey);
-      }
       this.#publishedFileCache.set(cacheKey, published);
     }
     return published;
@@ -312,7 +318,7 @@ export class CallbackMediaStore {
 
     if (entries.length === 0) return null;
 
-    const zipBytes = buildZipBuffer(entries);
+    const zipBytes = await createZipBufferAsync(entries);
     if (zipBytes.byteLength === 0 || zipBytes.byteLength > MAX_ARCHIVE_BYTES) return null;
 
     const rawLabel = [
@@ -358,18 +364,10 @@ export class CallbackMediaStore {
     await mkdir(reportsDir, { recursive: true, mode: 0o700 });
 
     const now = this.#now();
-    for (const [key, item] of this.#reports) {
+    for (const [key, item] of this.#reports.entries()) {
       if (item.expiresAt <= now) {
         this.#reports.delete(key);
         await unlink(join(reportsDir, item.filename)).catch(() => {});
-      }
-    }
-    if (this.#reports.size >= MAX_REPORTS) {
-      const oldest = this.#reports.keys().next().value;
-      if (oldest) {
-        const old = this.#reports.get(oldest);
-        this.#reports.delete(oldest);
-        if (old) await unlink(join(reportsDir, old.filename)).catch(() => {});
       }
     }
 
@@ -397,12 +395,8 @@ export class CallbackMediaStore {
     if (!baseUrl || !spec.images.length) return null;
 
     const now = this.#now();
-    for (const [key, existing] of this.#galleryBundles) {
+    for (const [key, existing] of this.#galleryBundles.entries()) {
       if (existing.expiresAt <= now) this.#galleryBundles.delete(key);
-    }
-    if (this.#galleryBundles.size >= MAX_GALLERY_BUNDLES) {
-      const oldest = this.#galleryBundles.keys().next().value;
-      if (oldest) this.#galleryBundles.delete(oldest);
     }
 
     const id = randomBytes(12).toString("hex");
@@ -509,31 +503,37 @@ export class CallbackMediaStore {
   async handleReportRequest(method: string, reportId: string, res: ServerResponse): Promise<void> {
     const meta = this.#reports.get(reportId);
     const reportPath = meta ? join(this.#mediaDir, "reports", meta.filename) : null;
-    if (!meta || meta.expiresAt <= this.#now() || !reportPath || !existsSync(reportPath)) {
+    if (!meta || meta.expiresAt <= this.#now() || !reportPath) {
       if (meta) this.#reports.delete(reportId);
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
       if (method === "HEAD") res.end();
       else res.end("报告链接已过期或不存在。");
       return;
     }
-    const html = await readFile(reportPath, "utf8").catch(() => null);
-    if (!html) {
+    const info = await stat(reportPath).catch(() => null);
+    if (!info || !info.isFile()) {
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
       if (method === "HEAD") res.end();
       else res.end("报告文件不存在。");
       return;
     }
-    const headers: Record<string, string> = {
+    const headers: Record<string, string | number> = {
       "Content-Type": "text/html; charset=utf-8",
-      "Content-Length": String(Buffer.byteLength(html, "utf8")),
+      "Content-Length": info.size,
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
       "X-Frame-Options": "SAMEORIGIN",
     };
-    res.writeHead(200, headers);
-    if (method === "HEAD") res.end();
-    else res.end(html);
+    if (method === "HEAD") {
+      res.writeHead(200, headers);
+      res.end();
+      return;
+    }
+    await this.#streamFile(reportPath, headers, res, () => {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+      res.end("报告文件不存在。");
+    });
   }
 
   async #serveMediaFile(method: string, reqUrl: URL, filename: string, res: ServerResponse): Promise<void> {
@@ -580,13 +580,59 @@ export class CallbackMediaStore {
       res.end();
       return;
     }
-    const bytes = await readFile(fullPath).catch(() => null);
-    if (!bytes) {
+    await this.#streamFile(fullPath, headers, res, () => {
       sendJsonResponse(res, 404, { code: 404, msg: "not found" });
-      return;
-    }
-    res.writeHead(200, { ...headers, "Content-Length": bytes.byteLength });
-    res.end(bytes);
+    });
+  }
+
+  #streamFile(
+    filePath: string,
+    headers: Record<string, string | number>,
+    res: ServerResponse,
+    onMissing: () => void,
+  ): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+      const stream = createReadStream(filePath);
+      const onClose = () => {
+        if (!stream.destroyed) stream.destroy();
+        done();
+      };
+      res.once("close", onClose);
+      res.once("error", onClose);
+      stream.once("open", () => {
+        if (res.writableEnded || res.destroyed) {
+          stream.destroy();
+          done();
+          return;
+        }
+        if (!res.headersSent) {
+          res.writeHead(200, headers);
+        }
+        stream.pipe(res);
+      });
+      stream.once("error", () => {
+        res.off("close", onClose);
+        res.off("error", onClose);
+        if (!res.headersSent) {
+          onMissing();
+        } else if (!res.writableEnded) {
+          res.destroy();
+        }
+        done();
+      });
+      res.once("finish", () => {
+        res.off("close", onClose);
+        res.off("error", onClose);
+        done();
+      });
+    });
   }
 
   async #storeMediaBuffer(bytes: Buffer, ext: string, contentType: string): Promise<PublishedMedia | null> {

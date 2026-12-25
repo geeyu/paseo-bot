@@ -13,6 +13,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
+import { LRUCache } from "lru-cache";
 import { z } from "zod";
 import { loadCallbackConfig, type CallbackConfig } from "./callback-config.ts";
 import {
@@ -41,7 +42,9 @@ import type {
   PublishedReport,
 } from "./media/publisher-types.ts";
 import { sharedMediaRoot } from "./paths.ts";
+import type { RuntimeDb } from "./runtime-db.ts";
 
+export { BUILT_IN_REPORT_URL_RE } from "./callback-media.ts";
 export {
   callbackConfigSchema,
   hasLegacyInlineCallbackSecret,
@@ -88,6 +91,8 @@ const studioInputSchema = z.object({
 interface CardActionBase {
   connectionId: string;
   chatId: string;
+  /** Structured group flag so non-`group:` channel chat IDs (e.g. Feishu `oc_xxx`) enforce group policies. */
+  isGroup?: boolean;
   expectedUserId?: string;
   cardTitle: string;
   cardBody: string;
@@ -149,6 +154,8 @@ export interface CallbackServerOptions {
   configPath?: string;
   /** Optional HMAC secret override (e.g. from SecretStore); used when env var is unset. */
   secretOverride?: string;
+  /** Optional SQLite runtime database for restart-surviving card actions & Studio sessions. */
+  db?: RuntimeDb;
   mediaDir?: string;
   mediaTtlMs?: number;
   onAction: (spec: CardActionSpec, ctx: CallbackContext) => Promise<void>;
@@ -219,22 +226,36 @@ export class CallbackServer implements MediaPublisher {
   readonly #options: CallbackServerOptions;
   readonly #log: (level: "info" | "warn" | "error", message: string) => void;
   readonly #now: () => number;
+  readonly #db?: RuntimeDb;
   readonly #mediaDir: string;
   readonly #mediaStore: CallbackMediaStore;
-  readonly #actions = new Map<string, StoredAction>();
   readonly #groups = new Map<string, Set<string>>();
-  readonly #studioSessions = new Map<string, StudioSessionRecord>();
+  readonly #actions: LRUCache<string, StoredAction>;
+  readonly #studioSessions = new LRUCache<string, StudioSessionRecord>({ max: MAX_STUDIO_SESSIONS });
   readonly #persistChain = new WriteChain();
 
   #config: CallbackConfig | null = null;
   #server: Server | null = null;
   #boundPort: number | null = null;
+  #stopping = false;
 
   constructor(options: CallbackServerOptions) {
     this.#options = options;
     this.#log = options.log ?? (() => {});
     this.#now = options.now ?? (() => Date.now());
+    this.#db = options.db;
     this.#mediaDir = options.mediaDir ?? sharedMediaRoot();
+    this.#actions = new LRUCache<string, StoredAction>({
+      max: MAX_PENDING_ACTIONS,
+      dispose: (entry, id, reason) => {
+        if (reason === "set") return;
+        const group = this.#groups.get(entry.groupId);
+        if (group) {
+          group.delete(id);
+          if (group.size === 0) this.#groups.delete(entry.groupId);
+        }
+      },
+    });
     this.#mediaStore = new CallbackMediaStore({
       mediaDir: this.#mediaDir,
       mediaTtlMs: options.mediaTtlMs ?? DEFAULT_MEDIA_TTL_MS,
@@ -265,6 +286,7 @@ export class CallbackServer implements MediaPublisher {
 
   async start(secretOverride?: string): Promise<boolean> {
     if (this.#server) return true;
+    this.#stopping = false;
     const effectiveSecret = secretOverride?.trim() || this.#options.secretOverride?.trim();
     const cfg =
       this.#options.config !== undefined
@@ -279,6 +301,13 @@ export class CallbackServer implements MediaPublisher {
       secret: cfg.secret || effectiveSecret || randomBytes(32).toString("hex"),
     };
     this.#loadStudioSessionsSync();
+    if (this.#db) {
+      try {
+        this.#db.pruneExpiredInteractionTokens(this.#now());
+      } catch (error) {
+        this.#log("warn", `清理过期交互令牌失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     this.#mediaStore.loadSync();
 
     const server = createServer((req, res) => {
@@ -289,13 +318,32 @@ export class CallbackServer implements MediaPublisher {
     });
 
     try {
-      await new Promise<void>((resolve, reject) => {
+      const bound = await new Promise<boolean>((resolve, reject) => {
         server.once("error", reject);
         server.listen(this.#config!.port, this.#config!.host || "127.0.0.1", () => {
           server.off("error", reject);
-          resolve();
+          if (this.#stopping) {
+            try {
+              server.close();
+            } catch {
+              // ignore
+            }
+            resolve(false);
+            return;
+          }
+          resolve(true);
         });
       });
+      if (!bound || this.#stopping) {
+        try {
+          server.close();
+        } catch {
+          // ignore
+        }
+        this.#server = null;
+        this.#boundPort = null;
+        return false;
+      }
       const address = server.address() as AddressInfo | null;
       this.#boundPort = address?.port ?? this.#config.port;
       this.#server = server;
@@ -317,6 +365,7 @@ export class CallbackServer implements MediaPublisher {
   }
 
   async stop(): Promise<void> {
+    this.#stopping = true;
     await Promise.all([
       this.#persistChain.drain().catch(() => {}),
       this.#mediaStore.flush().catch(() => {}),
@@ -329,9 +378,23 @@ export class CallbackServer implements MediaPublisher {
     this.#mediaStore.clear();
     this.#studioSessions.clear();
     if (!current) return;
-    current.closeIdleConnections?.();
     await new Promise<void>((resolve) => {
-      current.close(() => resolve());
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(forceTimer);
+        resolve();
+      };
+      const forceTimer = setTimeout(finish, 1_200);
+      forceTimer.unref?.();
+      try {
+        current.close(finish);
+        current.closeIdleConnections?.();
+        current.closeAllConnections?.();
+      } catch {
+        finish();
+      }
     });
   }
 
@@ -377,19 +440,80 @@ export class CallbackServer implements MediaPublisher {
     if (!baseUrl) return null;
 
     const now = this.#now();
-    for (const [key, existing] of this.#studioSessions) {
+    for (const [key, existing] of this.#studioSessions.entries()) {
       if (existing.expiresAt <= now) this.#studioSessions.delete(key);
-    }
-    if (this.#studioSessions.size >= MAX_STUDIO_SESSIONS) {
-      const oldest = this.#studioSessions.keys().next().value;
-      if (oldest) this.#studioSessions.delete(oldest);
     }
 
     const token = randomBytes(16).toString("hex");
     const expiresAt = now + ttlMs;
-    this.#studioSessions.set(token, { ...spec, token, createdAt: now, expiresAt, runCount: 0 });
-    void this.#persistStudioSessions().catch(() => {});
+    const record: StudioSessionRecord = { ...spec, token, createdAt: now, expiresAt, runCount: 0 };
+    this.#studioSessions.set(token, record);
+    if (this.#db) {
+      this.#db.putInteractionToken({
+        tokenId: token,
+        kind: "studio_session",
+        groupId: null,
+        botId: spec.botId,
+        messageId: null,
+        specJson: JSON.stringify(record),
+        consumed: false,
+        expiresAt,
+        createdAt: now,
+      });
+    } else {
+      void this.#persistStudioSessions().catch(() => {});
+    }
     return { token, url: `${baseUrl}/studio/${token}`, expiresAt };
+  }
+
+  /** Retrieve an active Studio session from memory or SQLite `interaction_tokens` (surviving reloads). */
+  getStudioSession(token: string): StudioSessionRecord | null {
+    const now = this.#now();
+    let session = this.#studioSessions.get(token);
+    if (session && session.expiresAt <= now) {
+      this.#studioSessions.delete(token);
+      if (this.#db) this.#db.deleteInteractionToken(token);
+      return null;
+    }
+    if (!session && this.#db) {
+      const row = this.#db.getInteractionToken(token, { now });
+      if (row && row.kind === "studio_session") {
+        try {
+          const parsed = JSON.parse(row.specJson) as StudioSessionRecord;
+          if (parsed && typeof parsed.token === "string" && typeof parsed.expiresAt === "number" && parsed.expiresAt > now) {
+            session = parsed;
+            this.#studioSessions.set(token, parsed);
+          }
+        } catch {
+          this.#db.deleteInteractionToken(token);
+        }
+      }
+    }
+    return session ?? null;
+  }
+
+  /** Increment and persist the Studio session run counter in SQLite (or JSON fallback). */
+  markStudioRun(token: string): StudioSessionRecord | null {
+    const session = this.getStudioSession(token);
+    if (!session) return null;
+    session.runCount += 1;
+    this.#studioSessions.set(token, session);
+    if (this.#db) {
+      this.#db.putInteractionToken({
+        tokenId: session.token,
+        kind: "studio_session",
+        groupId: null,
+        botId: session.botId,
+        messageId: null,
+        specJson: JSON.stringify(session),
+        consumed: false,
+        expiresAt: session.expiresAt,
+        createdAt: session.createdAt,
+      });
+    } else {
+      void this.#persistStudioSessions().catch(() => {});
+    }
+    return session;
   }
 
   #studioSessionsPath(): string {
@@ -397,12 +521,35 @@ export class CallbackServer implements MediaPublisher {
   }
 
   #loadStudioSessionsSync(): void {
+    const now = this.#now();
+    if (this.#db) {
+      try {
+        const rows = this.#db.listInteractionTokensByKind("studio_session", {
+          includeConsumed: false,
+          includeExpired: false,
+          now,
+          limit: MAX_STUDIO_SESSIONS,
+        });
+        for (const row of rows) {
+          try {
+            const parsed = JSON.parse(row.specJson) as StudioSessionRecord;
+            if (parsed && typeof parsed.token === "string" && typeof parsed.expiresAt === "number" && parsed.expiresAt > now) {
+              this.#studioSessions.set(parsed.token, parsed);
+            }
+          } catch {
+            // ignore corrupted row
+          }
+        }
+      } catch (error) {
+        this.#log("warn", `从 SQLite 恢复生图工作台会话失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+      return;
+    }
     const file = this.#studioSessionsPath();
     if (!existsSync(file)) return;
     try {
       const parsed = JSON.parse(readFileSync(file, "utf8")) as StudioSessionRecord[];
       if (!Array.isArray(parsed)) return;
-      const now = this.#now();
       for (const item of parsed) {
         if (item && typeof item.token === "string" && typeof item.expiresAt === "number" && item.expiresAt > now) {
           this.#studioSessions.set(item.token, item);
@@ -414,6 +561,7 @@ export class CallbackServer implements MediaPublisher {
   }
 
   async #persistStudioSessions(): Promise<void> {
+    if (this.#db) return;
     await this.#persistChain.run(async () => {
       const now = this.#now();
       const list = [...this.#studioSessions.values()].filter((s) => s.expiresAt > now).slice(-MAX_STUDIO_SESSIONS);
@@ -432,20 +580,17 @@ export class CallbackServer implements MediaPublisher {
     if (!url || !secret) return null;
 
     this.#pruneExpired();
-    if (this.#actions.size >= MAX_PENDING_ACTIONS) {
-      const oldest = this.#actions.keys().next().value;
-      if (oldest) this.#deleteAction(oldest);
-    }
 
     const id = randomBytes(12).toString("hex");
     const now = this.#now();
+    const expiresAt = now + ttlMs;
     this.#actions.set(id, {
       id,
       groupId,
       spec,
       messageId: null,
       createdAt: now,
-      expiresAt: now + ttlMs,
+      expiresAt,
       consumed: false,
     });
     let members = this.#groups.get(groupId);
@@ -455,6 +600,20 @@ export class CallbackServer implements MediaPublisher {
     }
     members.add(id);
 
+    if (this.#db) {
+      this.#db.putInteractionToken({
+        tokenId: id,
+        kind: "card_action",
+        groupId,
+        botId: spec.connectionId,
+        messageId: null,
+        specJson: JSON.stringify(spec),
+        consumed: false,
+        expiresAt,
+        createdAt: now,
+      });
+    }
+
     const sig = this.#sign(id, secret);
     return { id, callbackUrl: url, extra: JSON.stringify({ v: 1, id, s: sig }) };
   }
@@ -462,6 +621,9 @@ export class CallbackServer implements MediaPublisher {
   /** Bind the platform `msg_id` (`yachMid`) to every button in the group after card delivery. */
   attachMessageId(groupId: string, messageId: string | undefined): void {
     if (!messageId) return;
+    if (this.#db) {
+      this.#db.attachInteractionGroupMessageId(groupId, messageId);
+    }
     const ids = this.#groups.get(groupId);
     if (!ids) return;
     for (const id of ids) {
@@ -492,14 +654,7 @@ export class CallbackServer implements MediaPublisher {
   }
 
   #deleteAction(id: string): void {
-    const existing = this.#actions.get(id);
-    if (!existing) return;
     this.#actions.delete(id);
-    const group = this.#groups.get(existing.groupId);
-    if (group) {
-      group.delete(id);
-      if (group.size === 0) this.#groups.delete(existing.groupId);
-    }
   }
 
   #consumeGroup(groupId: string): void {
@@ -513,8 +668,11 @@ export class CallbackServer implements MediaPublisher {
 
   #pruneExpired(): void {
     const now = this.#now();
-    for (const [id, entry] of this.#actions) {
+    for (const [id, entry] of this.#actions.entries()) {
       if (entry.expiresAt <= now) this.#deleteAction(id);
+    }
+    if (this.#db) {
+      this.#db.pruneExpiredInteractionTokens(now);
     }
   }
 
@@ -561,9 +719,8 @@ export class CallbackServer implements MediaPublisher {
     subRoute: string,
     jobId: string,
   ): Promise<void> {
-    const session = this.#studioSessions.get(token);
-    if (!session || session.expiresAt <= this.#now()) {
-      if (session) this.#studioSessions.delete(token);
+    const session = this.getStudioSession(token);
+    if (!session) {
       if (method === "GET" && !subRoute) {
         sendHtmlResponse(res, 404, renderStudioExpiredHtml());
       } else {
@@ -630,10 +787,9 @@ export class CallbackServer implements MediaPublisher {
         }
       }
 
-      session.runCount += 1;
-      void this.#persistStudioSessions().catch(() => {});
+      const updatedSession = this.markStudioRun(token) ?? session;
       try {
-        const started = await this.#options.onStudioGenerate(session, parsedInput);
+        const started = await this.#options.onStudioGenerate(updatedSession, parsedInput);
         sendJson(res, 202, started);
       } catch (error) {
         sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) });
@@ -695,10 +851,42 @@ export class CallbackServer implements MediaPublisher {
       return;
     }
 
-    const stored = this.#actions.get(actionId);
+    let stored = this.#actions.get(actionId);
     const now = this.#now();
+    if (!stored && this.#db) {
+      const persisted = this.#db.getInteractionToken(actionId, { includeExpired: true, now });
+      if (persisted && persisted.kind === "card_action") {
+        if (persisted.expiresAt <= now) {
+          this.#db.deleteInteractionToken(actionId);
+          sendJson(res, 200, { code: 200, msg: "action expired" });
+          return;
+        }
+        try {
+          const parsedSpec = JSON.parse(persisted.specJson) as CardActionSpec;
+          stored = {
+            id: persisted.tokenId,
+            groupId: persisted.groupId ?? persisted.tokenId,
+            spec: parsedSpec,
+            messageId: persisted.messageId,
+            createdAt: persisted.createdAt,
+            expiresAt: persisted.expiresAt,
+            consumed: persisted.consumed,
+          };
+          this.#actions.set(actionId, stored);
+          let members = this.#groups.get(stored.groupId);
+          if (!members) {
+            members = new Set();
+            this.#groups.set(stored.groupId, members);
+          }
+          members.add(actionId);
+        } catch {
+          this.#db.deleteInteractionToken(actionId);
+        }
+      }
+    }
     if (!stored || stored.expiresAt <= now) {
       if (stored) this.#deleteAction(actionId);
+      if (this.#db) this.#db.deleteInteractionToken(actionId);
       sendJson(res, 200, { code: 200, msg: "action expired" });
       return;
     }
@@ -717,9 +905,8 @@ export class CallbackServer implements MediaPublisher {
     }
     if (
       stored.spec.kind === "permission_decision" &&
-      stored.spec.allowedActorIds &&
-      stored.spec.allowedActorIds.length > 0 &&
-      (!actorUserId || !stored.spec.allowedActorIds.includes(actorUserId))
+      (stored.spec.allowedActorIds !== undefined || stored.spec.isGroup) &&
+      (!actorUserId || !(stored.spec.allowedActorIds ?? []).includes(actorUserId))
     ) {
       this.#log(
         "warn",
@@ -734,11 +921,24 @@ export class CallbackServer implements MediaPublisher {
       return;
     }
 
-    // 立即标记整组互斥按钮已消费，防止并发或双击重放
-    this.#consumeGroup(stored.groupId);
+    // 立即标记整组互斥按钮已消费，防止并发或双击重放（启用 SQLite 时走原子事务消费）
+    if (this.#db) {
+      const claimed = stored.groupId
+        ? this.#db.consumeInteractionGroup(stored.groupId, now)
+        : (this.#db.consumeInteractionToken(actionId, now) ? 1 : 0);
+      this.#consumeGroup(stored.groupId);
+      stored.consumed = true;
+      if (claimed === 0) {
+        sendJson(res, 200, { code: 200, msg: "already handled" });
+        return;
+      }
+    } else {
+      this.#consumeGroup(stored.groupId);
+    }
 
-    // 保留原始 64 位 msg_id 字符串精度
-    const exactBodyMsgId = /"msg_id"\s*:\s*"?(\d+)"?/.exec(rawBody)?.[1];
+    // 保留原始 64 位 msg_id 字符串精度（严格匹配完整数字字面量边界，避免错误截断非纯数字串）
+    const msgIdMatch = /"msg_id"\s*:\s*(?:"(\d+)"|(\d+)(?=\s*[,}]))/.exec(rawBody);
+    const exactBodyMsgId = msgIdMatch?.[1] ?? msgIdMatch?.[2];
     const msgId =
       exactBodyMsgId ||
       (typeof body.msg_id === "string" && body.msg_id.trim() ? body.msg_id.trim() : null) ||

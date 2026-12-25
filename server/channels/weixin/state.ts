@@ -4,7 +4,9 @@
 import { createHash } from "node:crypto";
 import { atomicWrite, readJson, WriteChain } from "../../files.ts";
 import { createPersistentDeduper } from "../middleware.ts";
-import { asRecord, nonEmptyString } from "./api.ts";
+import { asRecord, nonEmptyString, WEIXIN_CONTEXT_TOKEN_MAX_AGE_MS } from "./api.ts";
+
+export { WEIXIN_CONTEXT_TOKEN_MAX_AGE_MS };
 
 export interface WeixinContextTokenEntry {
   token: string;
@@ -74,11 +76,19 @@ function normalizeState(value: unknown): WeixinStateDoc {
         const parsed = asRecord(entry);
         const token = nonEmptyString(parsed?.token);
         if (!userId || !token) continue;
+        const messageTimeMs = timestampNum(parsed?.messageTimeMs);
+        const rawReceivedAt = timestampNum(parsed?.receivedAt);
+        const receivedAt =
+          rawReceivedAt !== null && rawReceivedAt > 0
+            ? rawReceivedAt
+            : messageTimeMs !== null && messageTimeMs > 0
+              ? messageTimeMs
+              : (rawReceivedAt ?? 0);
         users[userId] = {
           token,
           seq: seqString(parsed?.seq),
-          messageTimeMs: timestampNum(parsed?.messageTimeMs),
-          receivedAt: timestampNum(parsed?.receivedAt) ?? 0,
+          messageTimeMs,
+          receivedAt,
         };
       }
     }
@@ -102,19 +112,26 @@ function normalizeState(value: unknown): WeixinStateDoc {
 
 export class WeixinState {
   private readonly path: string;
+  private readonly onWarn?: (message: string) => void;
   private doc: WeixinStateDoc = emptyDoc();
   private readonly seenLru = createPersistentDeduper(SEEN_CAP);
   private chain = new WriteChain();
 
-  constructor(path: string) {
+  constructor(path: string, onWarn?: (message: string) => void) {
     this.path = path;
+    this.onWarn = onWarn;
   }
 
   async load(): Promise<void> {
-    const loaded = await readJson(this.path, normalizeState);
-    if (loaded) {
-      this.doc = loaded;
-      this.seenLru.hydrateIds(loaded.seenMessageIds);
+    try {
+      const loaded = await readJson(this.path, normalizeState);
+      if (loaded) {
+        this.doc = loaded;
+        this.seenLru.hydrateIds(loaded.seenMessageIds);
+      }
+    } catch (error) {
+      this.onWarn?.(`读取微信状态文件失败（${this.path}）：${error instanceof Error ? error.message : String(error)}`);
+      throw error;
     }
   }
 
@@ -150,11 +167,42 @@ export class WeixinState {
     return this.doc.contextTokens?.users[userId]?.token ?? undefined;
   }
 
+  contextTokenEntry(
+    toUserId: string,
+  ): { token: string; receivedAt: number; messageTimeMs: number | null } | undefined {
+    const entry = this.doc.contextTokens?.users[toUserId];
+    if (!entry) return undefined;
+    const effectiveReceivedAt =
+      entry.receivedAt <= 0 && entry.messageTimeMs !== null && entry.messageTimeMs > 0
+        ? entry.messageTimeMs
+        : entry.receivedAt;
+    return {
+      token: entry.token,
+      receivedAt: effectiveReceivedAt,
+      messageTimeMs: entry.messageTimeMs,
+    };
+  }
+
+  isContextTokenExpired(
+    toUserId: string,
+    nowMs = Date.now(),
+    maxAgeMs = WEIXIN_CONTEXT_TOKEN_MAX_AGE_MS,
+  ): boolean {
+    const entry = this.doc.contextTokens?.users[toUserId];
+    if (!entry) return true;
+    const refTime =
+      entry.receivedAt <= 0 && entry.messageTimeMs !== null && entry.messageTimeMs > 0
+        ? entry.messageTimeMs
+        : entry.receivedAt;
+    return refTime > 0 && nowMs - refTime > maxAgeMs;
+  }
+
   async rememberContextToken(entry: {
     userId: string;
     contextToken: string;
     seq?: unknown;
     messageTimeMs?: number | null;
+    receivedAt?: number;
   }): Promise<void> {
     const users = this.doc.contextTokens?.users;
     if (!users) return;
@@ -163,7 +211,7 @@ export class WeixinState {
       token: entry.contextToken,
       seq: seqString(entry.seq),
       messageTimeMs: timestampNum(entry.messageTimeMs ?? null),
-      receivedAt: Date.now(),
+      receivedAt: timestampNum(entry.receivedAt ?? null) ?? Date.now(),
     };
     if (previous) {
       if (previous.seq !== null && next.seq !== null && BigInt(next.seq) <= BigInt(previous.seq)) return;
@@ -174,7 +222,10 @@ export class WeixinState {
     delete users[entry.userId];
     users[entry.userId] = next;
     const keys = Object.keys(users);
-    if (keys.length > CONTEXT_TOKEN_CAP) delete users[keys[0]];
+    while (keys.length > CONTEXT_TOKEN_CAP) {
+      const oldest = keys.shift();
+      if (oldest !== undefined) delete users[oldest];
+    }
     await this.persist();
   }
 
@@ -183,7 +234,10 @@ export class WeixinState {
     delete runs[messageId];
     runs[messageId] = { toUserId, runId };
     const keys = Object.keys(runs);
-    if (keys.length > INBOUND_RUN_CAP) delete runs[keys[0]];
+    while (keys.length > INBOUND_RUN_CAP) {
+      const oldest = keys.shift();
+      if (oldest !== undefined) delete runs[oldest];
+    }
     await this.persist();
   }
 
@@ -197,6 +251,11 @@ export class WeixinState {
   }
 
   private async persist(): Promise<void> {
-    await this.chain.run(() => atomicWrite(this.path, this.doc));
+    try {
+      await this.chain.run(() => atomicWrite(this.path, this.doc));
+    } catch (error) {
+      this.onWarn?.(`写入微信状态文件失败（${this.path}）：${error instanceof Error ? error.message : String(error)}`);
+      throw error;
+    }
   }
 }

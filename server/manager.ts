@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
@@ -30,6 +30,7 @@ import { CHANNEL_IDS, type BotChannelId, type ChannelId, type OutboundCard, type
 import { imSettings, type ImSettings } from "../shared/settings.ts";
 import { A2aRouter, type A2aAskResult } from "./a2a.ts";
 import { waitForTask } from "./agents.ts";
+import { OwnerAlertRouter, type AlertEmitInput, type AlertIncidentRecord, type AlertSink } from "./alerts.ts";
 import { Bridge } from "./bridge.ts";
 import {
   CallbackServer,
@@ -45,7 +46,7 @@ import {
 } from "./compat.ts";
 import { BotConsoleServer } from "./console-server.ts";
 import { ConfigSnapshotStore, type SnapshotSummary } from "./config-snapshots.ts";
-import { connectLocalDaemon, type DaemonConnection } from "./daemon.ts";
+import { connectLocalDaemon, readDaemonLock, type DaemonConnection } from "./daemon.ts";
 import { DeferredRegistry } from "./deferred.ts";
 import { redactOutboundText } from "./dlp.ts";
 import { sleep, WriteChain } from "./files.ts";
@@ -65,18 +66,30 @@ import {
   clearMemoryCaches,
   ensureSpaceScaffold,
   parseMemoryEntries,
+  resolveSessionToolAvailability,
   syncSoulFrontmatter,
   testMemoryBackend as probeMemoryBackend,
 } from "./memory.ts";
 import type { SharedOpenVikingConfig } from "./memory-openviking.ts";
-import { RuntimeDb, type ActivityEvent, type ScheduleRunRecord } from "./runtime-db.ts";
-import { deliverCollectedImages, prepareOutboundImages } from "./channels/card-renderer.ts";
+import {
+  UnifiedOutbox,
+  type OutboundRecord,
+  type OutboundSource,
+  type OutboundStatus,
+} from "./outbox.ts";
+import { RuntimeDb, type ActivityEvent, type AlertState, type ScheduleRunRecord } from "./runtime-db.ts";
+import {
+  deliverCollectedImages,
+  prepareOutboundImages,
+  type ExtractedMarkdownImage,
+} from "./channels/card-renderer.ts";
+import { isGroupTarget, normalizeChannelTarget } from "./channels/errors.ts";
 import type { AdapterContext, ChannelAdapter, ChannelDefinition, PairingSession } from "./channels/types.ts";
 import { AgentQueue } from "./queue.ts";
 import { Registry } from "./registry.ts";
 import { SecretStore } from "./secret-store.ts";
 import { A2A_TRACE_LABEL, CONNECTION_LABEL, CONVERSATION_LABEL, migrateBindingTargets, Router, SPACE_LABEL, TARGET_CHAT_LABEL } from "./routing.ts";
-import { Scheduler, type ScheduleRunOutcome, type UpsertScheduleInput } from "./scheduler.ts";
+import { Scheduler, type ScheduleExecutionMeta, type ScheduleRunOutcome, type UpsertScheduleInput } from "./scheduler.ts";
 import { StateStore } from "./state-store.ts";
 import { buildBotAgentTools, type SendCardToolInput, type SendCardToolResult } from "./tools.ts";
 import { WebhookManager, type UpsertWebhookInput } from "./webhooks.ts";
@@ -99,6 +112,24 @@ interface ActiveConnection {
   state: StateStore;
   controller: AbortController;
   startTask: Promise<void>;
+  orphansResumed: boolean;
+}
+
+export type HostNotifier = (payload: { title: string; body: string; key: string }) => Promise<void>;
+
+async function withTimeoutBudget(promise: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ms);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function expandTildePath(raw: string): string {
@@ -116,36 +147,54 @@ interface PairingAttempt {
 }
 
 const pairingTtlMs = 30 * 60_000;
+const WEIXIN_REPLY_WINDOW_MS = 23.5 * 60 * 60_000;
+const DAEMON_DRAIN_MS = 15_000;
+const STOP_OUTBOX_DRAIN_BUDGET_MS = 350;
+const STOP_PARALLEL_BUDGET_MS = 950;
+const STOP_SCHEDULER_DRAIN_BUDGET_MS = 180;
 
 /**
  * Extract the channel-native `chatId` from a normalized `conversationKey` (`dm:<chatId>` or `group:<chatId>[:<threadId>]`).
  * Preserves channel-scoped prefixes that contain a colon, such as Yach `user:<uid>` / `group:<cid>` or QQ `c2c:<id>` / `group:<id>`.
+ * Rejects internal synthetic conversation keys (`playground:`, `schedule:`, `heartbeat:`, `webhook:`, `a2a:`, `consolidate:`).
  */
-export function extractChatIdFromConvKey(conversationKey?: string): string | null {
+export function extractChatIdFromConvKey(
+  conversationKey?: string,
+  channel?: BotChannelId | string,
+): string | null {
   if (!conversationKey) return null;
-  let rest: string;
-  if (conversationKey.startsWith("dm:")) {
-    rest = conversationKey.slice(3);
-  } else if (conversationKey.startsWith("group:")) {
-    rest = conversationKey.slice(6);
-  } else {
+  const trimmed = conversationKey.trim();
+  if (!trimmed || (!trimmed.startsWith("dm:") && !trimmed.startsWith("group:"))) {
     return null;
+  }
+  if (channel) {
+    return normalizeChannelTarget(channel, trimmed);
+  }
+  let rest: string;
+  if (trimmed.startsWith("dm:")) {
+    rest = trimmed.slice(3);
+  } else {
+    rest = trimmed.slice(6);
   }
   if (!rest) return null;
   const sub = rest.split(":");
-  if (sub.length >= 2 && (sub[0] === "user" || sub[0] === "group" || sub[0] === "c2c")) {
+  if (sub.length >= 2 && (sub[0] === "user" || sub[0] === "group" || sub[0] === "c2c" || sub[0] === "guild" || sub[0] === "channel")) {
     return sub[1] ? `${sub[0]}:${sub[1]}` : null;
   }
-  return sub[0] || null;
+  const head = sub[0]?.trim() || "";
+  if (!head || head === "user" || head === "group" || head === "c2c" || head === "dm" || head === "guild" || head === "channel") return null;
+  return head;
 }
 
 /** Owns the plugin lifetime: registry, daemon link, per-connection adapters and
- * bridges, Space memory vault, `croner` scheduler, A2A router, pairing attempts,
- * and the RPC surface consumed by the client. */
+ * bridges, Space memory vault, `croner` scheduler, unified outbox, owner alert router,
+ * A2A router, pairing attempts, and the RPC surface consumed by the client. */
 export class Manager {
   readonly registry = new Registry();
   readonly secrets = new SecretStore();
   readonly runtimeDb = new RuntimeDb();
+  readonly outbox: UnifiedOutbox;
+  readonly alerts: OwnerAlertRouter;
   readonly scheduler: Scheduler;
   readonly a2a: A2aRouter;
   readonly callbackServer: CallbackServer;
@@ -153,8 +202,20 @@ export class Manager {
   readonly webhooks: WebhookManager;
   readonly healthMonitor: HealthMonitor;
   readonly snapshots: ConfigSnapshotStore;
+  readonly readyPromise: Promise<void>;
 
+  private resolveReady!: () => void;
+  private readySettled = false;
+  private hostNotifier: HostNotifier | null = null;
   private readonly active = new Map<string, ActiveConnection>();
+  private readonly states = new Map<string, Promise<StateStore>>();
+  private readonly loadedStates = new Map<string, StateStore>();
+  private readonly sentCardSessions = new LRUCache<string, number>({ max: 500, ttl: 60 * 60_000 });
+  private readonly transientOutboxImages = new LRUCache<string, ExtractedMarkdownImage[]>({
+    max: 200,
+    ttl: 24 * 60 * 60_000,
+  });
+  private readonly routers = new Map<string, Router>();
   private readonly connChains = new Map<string, WriteChain>();
   private readonly attempts = new Map<string, PairingAttempt>();
   private readonly errors = new Map<string, string>();
@@ -165,6 +226,8 @@ export class Manager {
   private readonly spacePathCache = new Map<string, string>();
   private readonly memoryCountCache = new Map<string, number>();
   private readonly openVikingKeyCache = new Map<string, string>();
+  private readonly drainingDaemonConnections = new Set<DaemonConnection>();
+  private readonly drainingDaemonTimers = new Set<ReturnType<typeof setTimeout>>();
   private readonly spaceService: ManagerSpaceService;
   private readonly memoryService: ManagerMemoryService;
   private readonly studioService: ManagerStudioService;
@@ -190,29 +253,184 @@ export class Manager {
     this.home = home;
     this.root = root;
     this.events.setMaxListeners(100);
+    this.readyPromise = new Promise<void>((resolveReady) => {
+      this.resolveReady = () => {
+        if (this.readySettled) return;
+        this.readySettled = true;
+        resolveReady();
+      };
+    });
     this.deferred = new DeferredRegistry({
       sweep: (jobId) => this.sweepDeferred(jobId),
       intervalMs: 60_000,
     });
+    this.alerts = new OwnerAlertRouter({
+      db: this.runtimeDb,
+      resolvePrimarySink: () => this.resolvePrimaryAlertSink(),
+      listFallbackSinks: () => this.listFallbackAlertSinks(),
+      sendImAlert: async (sink, text, card) => {
+        const conn = this.registry.get(sink.botId);
+        if (!conn || !conn.enabled || conn.channel === "internal") return false;
+        const res = await this.deliverOutboundText(conn, sink.chatId, text, card, {
+          skipOutbox: true,
+          isAlert: true,
+        });
+        return res.delivered;
+      },
+      sendHostNotification: async (payload) => {
+        if (this.hostNotifier) {
+          await this.hostNotifier(payload);
+        }
+      },
+      getQuietHours: async () => {
+        const s = (await this.settings().catch(() => ({}))) as Record<string, unknown>;
+        if (s.alertQuietHoursEnabled !== true) return null;
+        const start =
+          typeof s.alertQuietHoursStart === "string" && s.alertQuietHoursStart.trim()
+            ? s.alertQuietHoursStart.trim()
+            : "23:00";
+        const end =
+          typeof s.alertQuietHoursEnd === "string" && s.alertQuietHoursEnd.trim()
+            ? s.alertQuietHoursEnd.trim()
+            : "08:00";
+        return { enabled: true, start, end, timezone: "Asia/Shanghai", allowCritical: true };
+      },
+      consoleUrl: () => {
+        const info = this.consoleServer.getInfo();
+        return info.publicUrl || info.openUrl || null;
+      },
+      log: (level, message) => console[level === "info" ? "log" : level](message),
+    });
+    this.outbox = new UnifiedOutbox({
+      db: this.runtimeDb,
+      isChannelReady: (botId) => {
+        const conn = this.registry.get(botId);
+        if (!conn || !conn.enabled) return false;
+        if (conn.channel === "internal") return true;
+        return this.active.has(botId) && this.ready.has(botId) && !this.errors.has(botId);
+      },
+      deliver: (record) => this.deliverOutboxRecord(record),
+      onDeadLetter: async (record, classified) => {
+        this.transientOutboxImages.delete(record.dedupeKey);
+        const bot = this.registry.get(record.botId);
+        this.runtimeDb.record({
+          botId: record.botId,
+          kind: "im_out",
+          title: `出站投递转入死信：${record.sourceName || record.source}`,
+          summary: `[${classified.errorClass}${classified.code ? `:${classified.code}` : ""}] ${classified.message}`.slice(0, 300),
+          status: "error",
+        });
+        this.emitChange("outbox_dead_letter", record.botId);
+        await this.alerts.emit({
+          dedupeKey: `outbox_dlq:${record.botId}:${record.chatId}:${classified.code ?? classified.errorClass}`,
+          severity: classified.errorClass === "PERMANENT" ? "critical" : "warning",
+          category: "delivery_failed",
+          title: `消息投递失败（死信）· ${record.sourceName || bot?.name || record.source}`,
+          detail: `[${classified.errorClass}${classified.code ? ` / ${classified.code}` : ""}] ${classified.message}`,
+          playbookHint: classified.playbookHint,
+          sourceBotId: record.botId,
+          sourceBotName: bot?.name ?? null,
+          sourceChatId: record.chatId,
+          deadLetterId: record.id,
+          contentPreview: record.payload.text.slice(0, 180),
+        });
+      },
+      onUncertain: async (record, detail) => {
+        this.transientOutboxImages.delete(record.dedupeKey);
+        const bot = this.registry.get(record.botId);
+        this.runtimeDb.record({
+          botId: record.botId,
+          kind: "im_out",
+          title: `出站投递结果不确定：${record.sourceName || record.source}`,
+          summary: detail.slice(0, 300),
+          status: "error",
+        });
+        this.emitChange("outbox_uncertain", record.botId);
+        await this.alerts.emit({
+          dedupeKey: `outbox_uncertain:${record.botId}:${record.chatId}:${record.sourceId ?? record.id}`,
+          severity: "warning",
+          category: "delivery_uncertain",
+          title: `消息投递状态不确定 · ${record.sourceName || bot?.name || record.source}`,
+          detail,
+          playbookHint: "对方可能已收到该消息，系统已禁止自动重试防刷屏；请核实聊天记录后在控制台决定是否重发。",
+          sourceBotId: record.botId,
+          sourceBotName: bot?.name ?? null,
+          sourceChatId: record.chatId,
+          deadLetterId: record.id,
+          contentPreview: record.payload.text.slice(0, 180),
+        });
+      },
+      onDelivered: async (record) => {
+        this.transientOutboxImages.delete(record.dedupeKey);
+        this.emitChange("outbox_delivered", record.botId);
+        const note =
+          record.status === "replayed"
+            ? `死信记录 ${record.id} 已手动重发成功（${record.sourceName || record.source}）`
+            : `目标投递已恢复送达（${record.sourceName || record.source}）`;
+        let totalResolved = 0;
+        if (record.status === "replayed") {
+          const exact = await this.alerts
+            .resolveByDeadLetterId(record.id, note)
+            .catch(() => ({ resolvedCount: 0, notifiedCount: 0 }));
+          totalResolved += exact.resolvedCount;
+        }
+        // Only bulk-resolve channel/chat prefix alerts when NO other unresolved dead_letter/uncertain records remain for this target.
+        const remainingDlq = this.runtimeDb.countUnresolvedOutbound(record.botId, record.chatId, ["dead_letter"]);
+        if (remainingDlq === 0) {
+          const dlqRes = await this.alerts
+            .resolveByPrefix(`outbox_dlq:${record.botId}:${record.chatId}:`, note)
+            .catch(() => ({ resolvedCount: 0, notifiedCount: 0 }));
+          totalResolved += dlqRes.resolvedCount;
+        }
+        const remainingUnc = this.runtimeDb.countUnresolvedOutbound(record.botId, record.chatId, ["uncertain"]);
+        if (remainingUnc === 0) {
+          const uncRes = await this.alerts
+            .resolveByPrefix(`outbox_uncertain:${record.botId}:${record.chatId}:`, note)
+            .catch(() => ({ resolvedCount: 0, notifiedCount: 0 }));
+          totalResolved += uncRes.resolvedCount;
+        }
+        if (totalResolved > 0) {
+          this.emitChange("alerts_changed", record.botId);
+        }
+      },
+      log: (level, message) => console[level === "info" ? "log" : level](message),
+    });
     this.scheduler = new Scheduler({
       db: this.runtimeDb,
       deferCatchUp: true,
-      execute: (entry) => this.executeSchedule(entry),
+      execute: (entry, meta) => this.executeSchedule(entry, meta),
       onChange: (connectionId, reason) => this.emitChange(reason, connectionId),
+      onCrashedRunsReaped: async (runs) => {
+        const names = [...new Set(runs.map((r) => r.scheduleName))].slice(0, 5).join("、");
+        await this.alerts
+          .emit({
+            dedupeKey: "scheduler:boot_reaped",
+            severity: "warning",
+            category: "schedule_interrupted",
+            title: `启动收割 ${runs.length} 条中断定时任务`,
+            detail: `上次进程异常退出时中断了 ${runs.length} 条运行中定时任务（${names}），已标记为失败收割。`,
+            playbookHint: "可在控制台定时任务历史中查看中断记录并按需手动重跑。",
+            sourceBotId: runs[0]?.botId ?? null,
+          })
+          .catch(() => {});
+      },
+      onCircuitOpen: async (entry, detail) => {
+        const bot = this.registry.get(entry.connectionId);
+        await this.alerts
+          .emit({
+            dedupeKey: `schedule_circuit:${entry.id}`,
+            severity: "critical",
+            category: "schedule_circuit_open",
+            title: `定时任务已连续失败自动熔断 · ${entry.name}`,
+            detail,
+            playbookHint: "该定时任务已自动暂停，请排查目标会话/模型配置后在控制台手动重新启用。",
+            sourceBotId: entry.connectionId,
+            sourceBotName: bot?.name ?? null,
+            sourceChatId: entry.chatId,
+          })
+          .catch(() => {});
+      },
       onRunComplete: (ev) => {
-        this.runtimeDb.recordScheduleRun({
-          scheduleId: ev.entry.id,
-          botId: ev.entry.connectionId,
-          scheduleName: ev.entry.name,
-          kind: ev.entry.kind,
-          triggerSource: ev.triggerSource,
-          status: ev.status,
-          delivered: ev.delivered,
-          detail: ev.detail,
-          outputPreview: ev.preview,
-          durationMs: ev.durationMs,
-          startedAt: ev.startedAt,
-        });
         const srcTag = ev.triggerSource === "manual" ? "手动" : ev.triggerSource === "catchup" ? "补发" : "定时";
         const deliverTag =
           ev.entry.kind === "memory_consolidate"
@@ -231,7 +449,11 @@ export class Manager {
           durationMs: ev.durationMs,
         });
         this.emitChange("activity", ev.entry.connectionId);
-        if (ev.status === "error" && ev.consecutiveErrors >= 2) {
+        if (ev.status === "ok") {
+          void this.alerts
+            .resolve(`schedule_exec:${ev.entry.id}`, `定时任务「${ev.entry.name}」已恢复正常执行`)
+            .catch(() => {});
+        } else if (ev.status === "error" && ev.consecutiveErrors >= 2) {
           const botName = this.registry.get(ev.entry.connectionId)?.name ?? "机器人";
           console.warn(
             `[paseo-bot scheduler] 定时任务连续失败 · ${botName} / ${ev.entry.name}（连续 ${ev.consecutiveErrors} 次）：${ev.detail ?? "未知错误"}`,
@@ -269,6 +491,7 @@ export class Manager {
       log: (level, message) => console[level === "info" ? "log" : level](`[paseo-bot webhook] ${message}`),
     });
     this.callbackServer = new CallbackServer({
+      db: this.runtimeDb,
       onAction: (spec, ctx) => this.handleCardCallbackAction(spec, ctx),
       onWebhook: (hookId, rawBody, headers) => this.webhooks.handleIncoming(hookId, rawBody, headers),
       onStudioGenerate: (session, payload) => this.studioService.handleStudioGenerate(session, payload),
@@ -310,6 +533,13 @@ export class Manager {
         listSnapshots: (limit) => this.listConfigSnapshots(limit),
         rollbackSnapshot: (id) => this.rollbackConfigSnapshot(id),
         getCompat: () => this.compatReport,
+        isDaemonHealthy: () => this.isDaemonHealthy(),
+        listOutbox: (opts) => this.listOutbox(opts),
+        replayOutbox: (id, opts) => this.replayOutbox(id, opts),
+        forwardOutboxToOwner: (id) => this.forwardOutboxToOwner(id),
+        discardOutbox: (id) => this.discardOutbox(id),
+        listAlerts: (opts) => this.listAlerts(opts),
+        ackAlert: (id) => this.ackAlert(id),
         subscribeEvents: (listener) => this.subscribeEvents(listener),
         eventSnapshot: (reason, connectionId) => this.eventSnapshot(reason, connectionId),
       },
@@ -322,13 +552,45 @@ export class Manager {
           const isReady = this.ready.has(c.id);
           const isActive = this.active.has(c.id);
           const status = !c.enabled ? "disabled" : err ? "error" : isReady ? "connected" : isActive ? "connecting" : "disconnected";
-          return { botId: c.id, name: c.name, channel: c.channel, enabled: c.enabled, status, error: err };
+          return {
+            botId: c.id,
+            name: c.name,
+            channel: c.channel,
+            enabled: c.enabled,
+            status,
+            error: err,
+            selfHealingReconnect: c.channel === "yach",
+          };
         }),
       reconnectChannel: async (botId) => {
         const conn = this.registry.get(botId);
         if (!conn || !conn.enabled) return;
         await this.deactivate(botId).catch(() => {});
         await this.activate(conn);
+      },
+      probeDaemon: async () => {
+        if (this.hostApi) {
+          return { ok: true, detail: "宿主注入 Paseo API 在线" };
+        }
+        const current = this.daemonConnection;
+        if (current) {
+          const stale = await current.isStale().catch(() => true);
+          if (!stale) {
+            return { ok: true, detail: `本地 Daemon 在线 (pid=${current.pid})` };
+          }
+          if (this.daemonConnection === current) {
+            this.daemonConnection = null;
+            this.daemonPromise = null;
+            void current.close().catch(() => {});
+          }
+          return { ok: false, detail: `本地 Daemon 实例已重启或切换 (原 pid=${current.pid})` };
+        }
+        try {
+          const lock = await readDaemonLock(this.home || process.env.PASEO_HOME || "");
+          return { ok: true, detail: `本地 Daemon 就绪 (pid=${lock.pid})` };
+        } catch (err) {
+          return { ok: false, detail: err instanceof Error ? err.message : "未检测到运行中的 Paseo Daemon" };
+        }
       },
       probeOpenViking: async () => {
         const shared = this.resolveSharedOpenViking();
@@ -341,11 +603,28 @@ export class Manager {
         return { configured: true, ok: res.ok, detail: res.detail };
       },
       probeCallback: () => ({
+        enabled: Boolean(this.callbackServer.publicBaseUrl),
         active: this.callbackServer.active,
         detail: this.callbackServer.active ? `就绪 (${this.callbackServer.publicBaseUrl})` : "未启用公网回调",
       }),
       probeConsole: () => this.consoleServer.probe(),
       recoverConsole: () => this.consoleServer.ensureHealthy(),
+      onAlert: async (ev) => {
+        const bot = ev.botId ? this.registry.get(ev.botId) : undefined;
+        await this.alerts.emit({
+          dedupeKey: ev.dedupeKey,
+          severity: ev.severity,
+          category: ev.category,
+          title: ev.title,
+          detail: ev.detail,
+          playbookHint: ev.playbookHint,
+          sourceBotId: ev.botId ?? null,
+          sourceBotName: bot?.name ?? null,
+        });
+      },
+      onResolved: async (dedupeKey, summary) => {
+        await this.alerts.resolve(dedupeKey, summary);
+      },
       onHealthEvent: (botId, title, summary, status) => {
         this.runtimeDb.record({ botId, kind: "health", title, summary, status });
         this.emitChange("health_alert", botId);
@@ -385,7 +664,8 @@ export class Manager {
       requireSpacePath: (id) => this.spaceService.requireSpacePath(id),
       resolveSpacePath: (conn) => this.resolveSpacePath(conn),
       resolveTargetChatIdForSchedule: (conn, explicit) => this.resolveTargetChatIdForSchedule(conn, explicit),
-      deliverOutboundText: (conn, explicit, text, card) => this.deliverOutboundText(conn, explicit, text, card),
+      deliverOutboundText: (conn, explicit, text, card, options) =>
+        this.deliverOutboundText(conn, explicit, text, card, options),
       paseoUrlForAgent: (agentId) => this.paseoUrlForAgent(agentId),
       makeLogger: (conn) => this.makeLogger(conn),
       emitChange: (reason, id) => this.emitChange(reason, id),
@@ -417,7 +697,11 @@ export class Manager {
           bot: input.bot,
         }),
       runBotPrompt: (conn, opts) => this.runBotPrompt(conn, opts),
-      deliverOutboundText: (conn, explicit, text, card) => this.deliverOutboundText(conn, explicit, text, card),
+      deliverOutboundText: (conn, explicit, text, card, options) =>
+        this.deliverOutboundText(conn, explicit, text, card, options),
+      emitAlert: async (input: AlertEmitInput) => {
+        await this.alerts.emit(input);
+      },
       emitChange: (reason, id) => this.emitChange(reason, id),
     });
   }
@@ -426,7 +710,17 @@ export class Manager {
     this.readSettings = read;
   }
 
-  /** Capture the host-injected PaseoApi from RPC/hook contexts (works seamlessly on desktop/remote hosts). */
+  /** Register Paseo host notification sender for parallel best-effort owner alerting. */
+  setHostNotifier(notifier: HostNotifier | null): void {
+    this.hostNotifier = notifier;
+  }
+
+  /** Report whether a Paseo daemon API (host-injected or live local client) is available. */
+  isDaemonHealthy(): boolean {
+    return Boolean(this.hostApi || this.daemonConnection);
+  }
+
+  /** Capture the host-injected PaseoApi from RPC/hook contexts (draining any prior local client gently over 15s). */
   provideHostApi(api: PaseoApi | undefined | null): void {
     if (!api) return;
     this.hostApi = api;
@@ -434,8 +728,181 @@ export class Manager {
       const old = this.daemonConnection;
       this.daemonConnection = null;
       this.daemonPromise = null;
-      void old.close().catch(() => {});
+      this.drainingDaemonConnections.add(old);
+      const timer = setTimeout(() => {
+        this.drainingDaemonTimers.delete(timer);
+        this.drainingDaemonConnections.delete(old);
+        void old.close().catch(() => {});
+      }, DAEMON_DRAIN_MS);
+      timer.unref?.();
+      this.drainingDaemonTimers.add(timer);
     }
+  }
+
+  private async getOrLoadState(connectionId: string): Promise<StateStore> {
+    const live = this.active.get(connectionId)?.state;
+    if (live) {
+      this.loadedStates.set(connectionId, live);
+      return live;
+    }
+    let pending = this.states.get(connectionId);
+    if (!pending) {
+      const store = new StateStore(connectionId);
+      pending = store
+        .load()
+        .then(() => {
+          this.loadedStates.set(connectionId, store);
+          return store;
+        })
+        .catch((err) => {
+          this.states.delete(connectionId);
+          throw err;
+        });
+      this.states.set(connectionId, pending);
+    }
+    return pending;
+  }
+
+  private isChannelHealthyForAlert(conn: Connection): boolean {
+    return (
+      conn.enabled &&
+      conn.channel !== "internal" &&
+      this.active.has(conn.id) &&
+      this.ready.has(conn.id) &&
+      !this.errors.has(conn.id)
+    );
+  }
+
+  private async resolveOwnerDmTarget(conn: Connection): Promise<string | null> {
+    if (conn.channel === "internal") return null;
+    const state = (await this.getOrLoadState(conn.id).catch(() => null))?.get();
+    const ownerChat = normalizeChannelTarget(conn.channel, state?.ownerChatId);
+    if (ownerChat && !isGroupTarget(conn.channel, ownerChat)) {
+      if (conn.channel === "weixin" && !this.hasFreshWeixinDm(state)) return null;
+      return ownerChat;
+    }
+    if (conn.channel === "weixin") {
+      if (!this.hasFreshWeixinDm(state)) return null;
+      const wxOwner = normalizeChannelTarget("weixin", conn.ownerUserId);
+      if (wxOwner && !isGroupTarget("weixin", wxOwner)) return wxOwner;
+    }
+    const firstOperator = conn.policy.operators[0]?.trim();
+    if (firstOperator) {
+      const opCandidate =
+        conn.channel === "yach"
+          ? normalizeChannelTarget("yach", firstOperator.startsWith("user:") ? firstOperator : `user:${firstOperator}`)
+          : conn.channel === "qq"
+            ? normalizeChannelTarget("qq", firstOperator.startsWith("c2c:") ? firstOperator : `c2c:${firstOperator}`)
+            : normalizeChannelTarget(conn.channel, firstOperator);
+      if (opCandidate && !isGroupTarget(conn.channel, opCandidate)) {
+        return opCandidate;
+      }
+    }
+    // Security privacy boundary: NEVER fall back to an arbitrary external DM on an open (`directMessages !== "operators"`) bot.
+    // Only consider `recentDm` when DM access is strictly restricted to configured `operators` and the peer is in `operators`.
+    if (conn.policy.directMessages === "operators" && conn.policy.operators.length > 0) {
+      const operatorSet = new Set(
+        conn.policy.operators
+          .map((op) => normalizeChannelTarget(conn.channel, op)?.replace(/^(?:user|c2c):/, "") ?? "")
+          .filter(Boolean),
+      );
+      const recentOperatorDm = Object.entries(state?.conversations ?? {})
+        .filter(([key]) => key.startsWith("dm:"))
+        .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
+        .find(([key]) => {
+          const normalized = normalizeChannelTarget(conn.channel, key);
+          if (!normalized || isGroupTarget(conn.channel, normalized)) return false;
+          const bare = normalized.replace(/^(?:user|c2c):/, "");
+          return operatorSet.has(bare);
+        });
+      if (recentOperatorDm) {
+        if (conn.channel === "weixin" && Date.now() - recentOperatorDm[1].updatedAt > WEIXIN_REPLY_WINDOW_MS) {
+          return null;
+        }
+        const dmTarget = normalizeChannelTarget(conn.channel, recentOperatorDm[0]);
+        if (dmTarget && !isGroupTarget(conn.channel, dmTarget)) return dmTarget;
+      }
+    }
+    return null;
+  }
+
+  private hasFreshWeixinDm(state: ReturnType<StateStore["get"]> | undefined): boolean {
+    if (!state) return false;
+    const latestDm = Object.entries(state.conversations)
+      .filter(([key]) => key.startsWith("dm:"))
+      .sort((a, b) => b[1].updatedAt - a[1].updatedAt)[0];
+    return Boolean(latestDm && Date.now() - latestDm[1].updatedAt <= WEIXIN_REPLY_WINDOW_MS);
+  }
+
+  private alertBotPriority(conn: Connection): number {
+    const channelScore =
+      conn.channel === "yach" ? 0 : conn.channel === "feishu" ? 10 : conn.channel === "qq" ? 20 : 30;
+    const isPersonalAdmin = resolveBotConfig(conn.bot).toolPolicy.profile === "personal_admin" ? 0 : 1;
+    const isOwnerDmOnly = conn.policy.directMessages === "operators" ? 0 : 1;
+    const hasOperators = conn.policy.operators.length > 0 ? 0 : 1;
+    return channelScore + isPersonalAdmin * 4 + isOwnerDmOnly * 2 + hasOperators;
+  }
+
+  private async resolvePrimaryAlertSink(): Promise<AlertSink | null> {
+    const rawSettings = (await this.settings().catch(() => ({}))) as Record<string, unknown>;
+    const configuredBotId = typeof rawSettings.ownerAlertBotId === "string" ? rawSettings.ownerAlertBotId.trim() : "";
+    const configuredChatId =
+      typeof rawSettings.ownerAlertChatId === "string" ? rawSettings.ownerAlertChatId.trim() : "";
+
+    if (configuredBotId) {
+      const explicit = this.registry.get(configuredBotId);
+      if (explicit && this.isChannelHealthyForAlert(explicit)) {
+        const explicitTarget =
+          normalizeChannelTarget(explicit.channel, configuredChatId) ?? (await this.resolveOwnerDmTarget(explicit));
+        if (explicitTarget) {
+          return {
+            botId: explicit.id,
+            botName: explicit.name,
+            channel: explicit.channel,
+            chatId: explicitTarget,
+          };
+        }
+      }
+    }
+
+    // Default primary owner alert sink: healthy Yach DM bot (preferring personal_admin & operator-DM bots)
+    const yachCandidates = this.registry
+      .list()
+      .filter((conn) => conn.channel === "yach" && this.isChannelHealthyForAlert(conn))
+      .sort((a, b) => this.alertBotPriority(a) - this.alertBotPriority(b));
+
+    for (const conn of yachCandidates) {
+      const chatId = await this.resolveOwnerDmTarget(conn);
+      if (chatId) {
+        return {
+          botId: conn.id,
+          botName: conn.name,
+          channel: conn.channel,
+          chatId,
+        };
+      }
+    }
+    return null;
+  }
+
+  private async listFallbackAlertSinks(): Promise<AlertSink[]> {
+    const candidates = this.registry
+      .list()
+      .filter((conn) => this.isChannelHealthyForAlert(conn))
+      .sort((a, b) => this.alertBotPriority(a) - this.alertBotPriority(b));
+    const sinks: AlertSink[] = [];
+    for (const conn of candidates) {
+      const chatId = await this.resolveOwnerDmTarget(conn);
+      if (chatId) {
+        sinks.push({
+          botId: conn.id,
+          botName: conn.name,
+          channel: conn.channel,
+          chatId,
+        });
+      }
+    }
+    return sinks;
   }
 
   /** Subscribe to live connection/group/conversation/memory/schedule/A2A changes (backs `im.events`). */
@@ -521,31 +988,51 @@ export class Manager {
   }
 
   private async run(): Promise<void> {
-    if (this.controller.signal.aborted) return;
-    this.compatReport = await detectRuntimeCompatibility().catch(() => this.compatReport);
-    if (!this.compatReport.ok) {
-      for (const warning of this.compatReport.warnings) {
-        console.warn(`[paseo-bot compat] ⚠️ ${warning}`);
+    try {
+      if (this.controller.signal.aborted) return;
+      this.compatReport = await detectRuntimeCompatibility().catch(() => this.compatReport);
+      if (!this.compatReport.ok) {
+        for (const warning of this.compatReport.warnings) {
+          console.warn(`[paseo-bot compat] ⚠️ ${warning}`);
+        }
+      } else {
+        console.log(
+          `[paseo-bot] compat ok · plugin=${this.compatReport.pluginVersion} node=${this.compatReport.nodeVersion} paseo=${this.compatReport.paseoVersion ?? "unknown"} (requires Node ${this.compatReport.requiredNode}, Paseo ${this.compatReport.requiredPaseo})`,
+        );
       }
-    } else {
-      console.log(
-        `[paseo-bot] compat ok · plugin=${this.compatReport.pluginVersion} node=${this.compatReport.nodeVersion} paseo=${this.compatReport.paseoVersion ?? "unknown"} (requires Node ${this.compatReport.requiredNode}, Paseo ${this.compatReport.requiredPaseo})`,
-      );
+      await this.registry.load();
+      await this.webhooks.load().catch(() => {});
+      if (this.controller.signal.aborted) return;
+      // Start Outbox BEFORE Scheduler loads so any boot misfire catchups can enqueue cleanly
+      this.outbox.start();
+      await this.scheduler.load();
+      try {
+        this.runtimeDb.pruneOutbound();
+      } catch {
+        // ignore retention prune failure on boot
+      }
+    } finally {
+      this.resolveReady();
     }
-    await this.registry.load();
-    await this.scheduler.load();
-    await this.webhooks.load().catch(() => {});
     if (this.controller.signal.aborted) return;
 
-    // Transparently migrate legacy inline callback.json secret into SecretStore (`0o600`).
-    let callbackSecret = (await this.secrets.readGlobal("callback").catch(() => undefined))?.secret;
+    // Transparently migrate legacy inline callback.json secret into SecretStore (`0o600`),
+    // or persist a generated stable secret on first boot so SQLite interaction tokens survive reloads.
+    let callbackSecret = (await this.secrets.readGlobal("callback").catch(() => undefined))?.secret?.trim();
     const legacyCallbackSecret = hasLegacyInlineCallbackSecret();
     if (!callbackSecret && legacyCallbackSecret) {
       await this.secrets.writeGlobal("callback", { secret: legacyCallbackSecret }).catch(() => {});
       await stripInlineCallbackSecret().catch(() => {});
       callbackSecret = legacyCallbackSecret;
     }
+    if (!callbackSecret && !process.env.PASEO_BOT_CALLBACK_SECRET?.trim()) {
+      const generated = randomBytes(32).toString("hex");
+      await this.secrets.writeGlobal("callback", { secret: generated }).catch(() => {});
+      callbackSecret = generated;
+    }
+    if (this.controller.signal.aborted) return;
     await this.callbackServer.start(callbackSecret).catch(() => {});
+    if (this.controller.signal.aborted) return;
     await this.consoleServer.start().catch(() => {});
     if (this.controller.signal.aborted) return;
     await this.memoryService.hydrateSharedOpenViking().catch(() => {});
@@ -576,18 +1063,48 @@ export class Manager {
   }
 
   private async performStop(): Promise<void> {
+    const stopStartedAt = Date.now();
+    this.resolveReady();
+
+    // 1. Immediately stop accepting new work & halt timers
     this.controller.abort();
     this.healthMonitor.stop();
-    this.scheduler.stop();
+    this.outbox.stop();
+    const schedulerStopPromise = this.scheduler.stop();
     this.webhooks.stop();
     this.deferred.stop();
     this.a2a.close();
-    await this.consoleServer.stop().catch(() => {});
-    await this.callbackServer.stop().catch(() => {});
-    for (const attempt of this.attempts.values()) await attempt.session.stop().catch(() => {});
+
+    for (const timer of this.drainingDaemonTimers) {
+      clearTimeout(timer);
+    }
+    this.drainingDaemonTimers.clear();
+
+    // 1b. Brief grace window (<= 350ms, 0ms when idle) for any in-flight outbox HTTP request to finish & commit to SQLite
+    await withTimeoutBudget(this.outbox.drainInFlight(STOP_OUTBOX_DRAIN_BUDGET_MS), STOP_OUTBOX_DRAIN_BUDGET_MS);
+
+    // 2. Parallel shutdown of HTTP servers, pairing sessions, active channels, and daemon links within 950ms budget
+    const parallelCloseTasks: Promise<unknown>[] = [
+      this.consoleServer.stop().catch(() => {}),
+      this.callbackServer.stop().catch(() => {}),
+      ...[...this.attempts.values()].map((attempt) => attempt.session.stop().catch(() => {})),
+      ...[...this.active.keys()].map((id) => this.deactivate(id).catch(() => {})),
+      ...[...this.drainingDaemonConnections].map((conn) => conn.close().catch(() => {})),
+    ];
+    if (this.daemonConnection) {
+      parallelCloseTasks.push(this.daemonConnection.close().catch(() => {}));
+    }
     this.attempts.clear();
-    for (const id of [...this.active.keys()]) await this.deactivate(id).catch(() => {});
-    await this.daemonConnection?.close().catch(() => {});
+    this.drainingDaemonConnections.clear();
+
+    await withTimeoutBudget(Promise.allSettled(parallelCloseTasks), STOP_PARALLEL_BUDGET_MS);
+
+    // 3. Drain scheduler write queue within 180ms budget before checkpointing SQLite
+    await withTimeoutBudget(
+      Promise.allSettled([schedulerStopPromise, this.scheduler.drain()]),
+      STOP_SCHEDULER_DRAIN_BUDGET_MS,
+    );
+
     this.daemonConnection = null;
     this.daemonPromise = null;
     this.hostApi = null;
@@ -596,18 +1113,49 @@ export class Manager {
     this.spacePathCache.clear();
     this.memoryCountCache.clear();
     this.openVikingKeyCache.clear();
+    this.sentCardSessions.clear();
+    this.transientOutboxImages.clear();
+    this.routers.clear();
+    this.states.clear();
+    this.loadedStates.clear();
     this.memoryService.clearCaches();
     this.errors.clear();
     this.ready.clear();
     this.connChains.clear();
     clearMemoryCaches();
-    this.runtimeDb.close();
+    this.runtimeDb.checkpointAndClose();
     this.events.removeAllListeners();
+    const stopElapsedMs = Date.now() - stopStartedAt;
+    console.log(`[paseo-bot] 优雅停机完成（耗时 ${stopElapsedMs}ms，WAL 已 checkpoint 关闭）`);
   }
 
-  /** Bounded retry; prefers host-injected PaseoApi, falls back to local daemon client. */
-  daemon(): Promise<PaseoApi> {
-    if (this.hostApi) return Promise.resolve(this.hostApi);
+  private getRouter(connection: Connection): Router {
+    let router = this.routers.get(connection.id);
+    if (!router) {
+      router = new Router(() => this.daemon(), this.makeLogger(connection), {
+        hasMediaPublisher: () => this.callbackServer.active,
+      });
+      this.routers.set(connection.id, router);
+    }
+    return router;
+  }
+
+  /** Bounded retry with daemon-drift self-healing; prefers host-injected PaseoApi, falls back to local daemon client. */
+  async daemon(): Promise<PaseoApi> {
+    if (this.hostApi) return this.hostApi;
+    const current = this.daemonConnection;
+    if (current) {
+      const stale = await current.isStale().catch(() => true);
+      if (stale && this.daemonConnection === current) {
+        this.daemonConnection = null;
+        this.daemonPromise = null;
+        console.warn(
+          `[paseo-bot daemon] 检测到本地 Paseo daemon 实例漂移（pid=${current.pid}, endpoint=${current.endpoint}），正在自动重建连接`,
+        );
+        void current.close().catch(() => {});
+      }
+    }
+    if (this.hostApi) return this.hostApi;
     if (!this.daemonPromise) {
       this.daemonPromise = this.connectDaemon();
     }
@@ -619,11 +1167,20 @@ export class Manager {
     const deadline = Date.now() + 60_000;
     let lastError: Error | null = null;
     while (!this.controller.signal.aborted && Date.now() < deadline) {
+      if (this.hostApi) {
+        this.daemonPromise = null;
+        return this.hostApi;
+      }
       try {
         const conn = await connectLocalDaemon(home);
         if (this.controller.signal.aborted) {
           await conn.close().catch(() => {});
           throw new UserFacingError("插件正在停止，无法连接本地 Paseo daemon。");
+        }
+        if (this.hostApi) {
+          await conn.close().catch(() => {});
+          this.daemonPromise = null;
+          return this.hostApi;
         }
         this.daemonConnection = conn;
         return conn.api;
@@ -746,6 +1303,7 @@ export class Manager {
 
   /** Build Paseo native agent tools for `agent.open.before` whenever a session belongs to a Bot Space. */
   buildToolsForSessionOpen(request: {
+    agentId?: string;
     cwd: string;
     labels: Readonly<Record<string, string>>;
     tools: AgentToolDefinition[];
@@ -765,13 +1323,31 @@ export class Manager {
       request.labels[SPACE_LABEL] ||
       this.syncSpacePathFromConfig(bot) ||
       (request.cwd?.trim() ? resolve(request.cwd) : null);
+    const convKey = request.labels[CONVERSATION_LABEL]?.trim() || "";
     const defaultChatId =
-      request.labels[TARGET_CHAT_LABEL]?.trim() ||
-      extractChatIdFromConvKey(request.labels[CONVERSATION_LABEL]);
+      normalizeChannelTarget(bot.channel, request.labels[TARGET_CHAT_LABEL]) ??
+      extractChatIdFromConvKey(convKey, bot.channel);
     const a2aTrace = (request.labels[A2A_TRACE_LABEL] ?? "")
       .split(",")
       .map((item) => item.trim())
       .filter(Boolean);
+
+    const recordCardSentFact = (res: SendCardToolResult): void => {
+      if (!res.delivered && !res.queued) return;
+      const ts = Date.now();
+      if (request.agentId) {
+        this.sentCardSessions.set(`agent:${request.agentId}`, ts);
+      }
+      if (convKey) {
+        this.sentCardSessions.set(`conv:${bot.id}:${convKey}`, ts);
+      }
+    };
+
+    const avail = resolveSessionToolAvailability(bot.bot, {
+      channel: bot.channel,
+      hasSpace: Boolean(spacePath),
+      hasMediaPublisher: this.callbackServer.active,
+    });
 
     const injected = buildBotAgentTools({
       bot,
@@ -780,10 +1356,21 @@ export class Manager {
       a2aTrace,
       scheduler: this.scheduler,
       a2a: this.a2a,
-      mediaPublisher: this.callbackServer,
-      sendCard: (cardInput) => this.sendBotCard({ id: bot.id, ...cardInput }),
-      generateImages: (imgInput) => this.generateBotImages({ id: bot.id, ...imgInput }),
-      openImageStudio: (studioInput) => this.openBotImageStudio({ id: bot.id, ...studioInput }),
+      ...(avail.hasMediaPublisher ? { mediaPublisher: this.callbackServer } : {}),
+      ...(avail.hasSendCard
+        ? {
+            sendCard: async (cardInput) => this.sendBotCard({ id: bot.id, ...cardInput }),
+            onCardSent: (res) => {
+              recordCardSentFact(res);
+            },
+          }
+        : {}),
+      ...(avail.hasGenerateImages
+        ? { generateImages: (imgInput) => this.generateBotImages({ id: bot.id, ...imgInput }) }
+        : {}),
+      ...(avail.hasOpenImageStudio
+        ? { openImageStudio: (studioInput) => this.openBotImageStudio({ id: bot.id, ...studioInput }) }
+        : {}),
       openVikingApiKey: this.getCachedOpenVikingApiKey(bot.id),
       onMemoryChanged: (botId) => {
         if (spacePath) void this.refreshMemoryCount(botId, spacePath);
@@ -850,6 +1437,7 @@ export class Manager {
           description: botCfg.identity.description,
           skills: botCfg.identity.skills,
           greeting: botCfg.identity.greeting,
+          botConfig: botCfg,
         }).catch(() => {});
         await this.refreshMemoryCount(connection.id, spacePath).catch(() => {});
       }
@@ -892,6 +1480,7 @@ export class Manager {
         description: botCfg.identity.description,
         skills: botCfg.identity.skills,
         greeting: botCfg.identity.greeting,
+        botConfig: botCfg,
       }).catch(() => {});
       await this.refreshMemoryCount(connection.id, spacePath).catch(() => {});
     }
@@ -965,6 +1554,7 @@ export class Manager {
         description: botCfg.identity.description,
         skills: botCfg.identity.skills,
         greeting: botCfg.identity.greeting,
+        botConfig: botCfg,
       }).catch(() => {});
       if (input.name !== undefined || input.bot !== undefined) {
         await syncSoulFrontmatter(spacePath, {
@@ -980,26 +1570,29 @@ export class Manager {
     await this.scheduler.syncManagedConsolidation(saved, Boolean(spacePath));
 
     if (input.target !== undefined || input.bindings !== undefined) {
+      const targetChanged =
+        input.target !== undefined && JSON.stringify(current.target ?? null) !== JSON.stringify(saved.target ?? null);
       const sharedAgentId =
         saved.target?.kind === "agent" && saved.target.sharedHistory !== false ? saved.target.agentId : null;
       const singleAgentId =
         saved.target?.kind === "agent" && saved.target.sharedHistory === false ? saved.target.agentId : null;
       let singleAgentClaimed = false;
-      const live = this.active.get(saved.id);
-      let state = live?.state;
-      if (!state) {
-        state = new StateStore(saved.id);
-        await state.load();
-      }
+      const state = await this.getOrLoadState(saved.id);
       await state.mutate((draft) => {
         for (const [key, conversation] of Object.entries(draft.conversations)) {
-          const explicit = saved.bindings[key];
+          const prevBinding = current.bindings[key] ?? null;
+          const nextBinding = saved.bindings[key] ?? null;
+          const bindingChanged = JSON.stringify(prevBinding) !== JSON.stringify(nextBinding);
+          // Only touch conversations whose effective target actually changed (never wipe unrelated chats)
+          if (!bindingChanged && !targetChanged) continue;
+          if (!bindingChanged && targetChanged && prevBinding) continue;
+
           let expected: string | null = null;
-          if (explicit?.kind === "agent") {
-            expected = explicit.agentId;
-          } else if (sharedAgentId) {
+          if (nextBinding?.kind === "agent") {
+            expected = nextBinding.agentId;
+          } else if (!nextBinding && sharedAgentId) {
             expected = sharedAgentId;
-          } else if (singleAgentId && conversation.agentId === singleAgentId && !singleAgentClaimed) {
+          } else if (!nextBinding && singleAgentId && conversation.agentId === singleAgentId && !singleAgentClaimed) {
             expected = singleAgentId;
             singleAgentClaimed = true;
           }
@@ -1030,6 +1623,10 @@ export class Manager {
     const removed = await this.registry.remove(id);
     await this.secrets.remove(id);
     if (removed) {
+      const cachedState = this.loadedStates.get(id);
+      await cachedState?.drain().catch(() => {});
+      this.states.delete(id);
+      this.loadedStates.delete(id);
       await rm(connectionRoot(id), { recursive: true, force: true }).catch(() => {});
       this.runtimeDb.clearBot(id);
       this.errors.delete(id);
@@ -1037,6 +1634,7 @@ export class Manager {
       this.spacePathCache.delete(id);
       this.memoryCountCache.delete(id);
       this.openVikingKeyCache.delete(id);
+      this.routers.delete(id);
       this.connChains.delete(id);
       clearMemoryCaches();
       this.emitChange("disconnected", id);
@@ -1140,7 +1738,12 @@ export class Manager {
     await this.registry.mutate(id, (entry) => ({
       ...entry,
       bindings: Object.fromEntries(
-        Object.entries(entry.bindings).filter(([key]) => key !== chatId && extractChatIdFromConvKey(key) !== chatId),
+        Object.entries(entry.bindings).filter(
+          ([key]) =>
+            key !== chatId &&
+            extractChatIdFromConvKey(key, entry.channel) !== chatId &&
+            extractChatIdFromConvKey(key) !== chatId,
+        ),
       ),
     }) as Connection);
     await this.active.get(id)?.adapter?.leaveChat?.(chatId).catch(() => {});
@@ -1320,8 +1923,7 @@ export class Manager {
     if (this.controller.signal.aborted) return;
     await this.deactivateUnlocked(connection.id).catch(() => {});
     this.assertNoDuplicateChannelInstance(connection.channel, connection.name, connection.id);
-    const state = new StateStore(connection.id);
-    await state.load();
+    const state = await this.getOrLoadState(connection.id);
     const connController = new AbortController();
     const connSignal = AbortSignal.any([this.controller.signal, connController.signal]);
 
@@ -1335,6 +1937,7 @@ export class Manager {
           description: botCfg.identity.description,
           skills: botCfg.identity.skills,
           greeting: botCfg.identity.greeting,
+          botConfig: botCfg,
         }).catch(() => {});
       }
       this.active.set(connection.id, {
@@ -1343,10 +1946,12 @@ export class Manager {
         state,
         controller: connController,
         startTask: Promise.resolve(),
+        orphansResumed: true,
       });
       this.ready.add(connection.id);
       this.errors.delete(connection.id);
       this.scheduler.notifyConnectionReady(connection.id);
+      void this.outbox.notifyChannelReady(connection.id).catch(() => {});
       this.emitChange("ready", connection.id);
       return;
     }
@@ -1390,7 +1995,7 @@ export class Manager {
         readOpenVikingApiKey: () => this.readOpenVikingApiKey(connection.id),
         openImageStudio: (studioInput) => this.openBotImageStudio({ id: connection.id, ...studioInput }),
       },
-      new Router(() => this.daemon(), this.makeLogger(connection)),
+      this.getRouter(connection),
     );
     let entry!: ActiveConnection;
     const markReadyAndRecover = (): void => {
@@ -1400,8 +2005,25 @@ export class Manager {
       this.ready.add(connection.id);
       this.errors.delete(connection.id);
       this.scheduler.notifyConnectionReady(connection.id);
+      void this.outbox.notifyChannelReady(connection.id).catch(() => {});
       if (!wasReady || hadError) {
+        // Resolve any cross-restart persisted `channel_down` alert BEFORE flushing pending alerts,
+        // so stale pre-restart disconnect alerts are cleanly resolved rather than re-sent.
+        void this.alerts
+          .resolve(`channel:${connection.id}`, `机器人「${connection.name}」通道已恢复在线`)
+          .then((res) => {
+            if (res.resolved) this.emitChange("alerts_changed", connection.id);
+          })
+          .catch(() => {})
+          .finally(() => {
+            void this.alerts.flushPendingAlerts().catch(() => {});
+          });
         this.emitChange("ready", connection.id);
+      } else {
+        void this.alerts.flushPendingAlerts().catch(() => {});
+      }
+      if (!entry.orphansResumed) {
+        entry.orphansResumed = true;
         this.resumeOrphanJobs(connection, entry);
       }
     };
@@ -1445,12 +2067,23 @@ export class Manager {
       },
     };
     adapter = definition.create(context);
-    entry = { adapter, bridge, state, controller: connController, startTask: Promise.resolve() };
+    entry = {
+      adapter,
+      bridge,
+      state,
+      controller: connController,
+      startTask: Promise.resolve(),
+      orphansResumed: false,
+    };
     this.active.set(connection.id, entry);
+    // Yach SDK completes TCP/WS auth asynchronously after start(); wait for onReady rather than marking false-ready.
+    const asyncHandshakeChannel = connection.channel === "yach";
     entry.startTask = adapter
       .start()
       .then(() => {
-        markReadyAndRecover();
+        if (!asyncHandshakeChannel) {
+          markReadyAndRecover();
+        }
       })
       .catch((error) => {
         if (this.active.get(connection.id) !== entry) return;
@@ -1633,6 +2266,73 @@ export class Manager {
     return this.memoryService.saveGlobalOpenViking(input);
   }
 
+  private async runBotPromptDetailed(
+    connection: Connection,
+    options: {
+      prompt: string;
+      conversationKey: string;
+      title: string;
+      background?: boolean;
+      persistConversation?: boolean;
+      extraLabels?: Record<string, string>;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+      archiveAfterRun?: boolean;
+    },
+  ): Promise<{ reply: string; agentId: string }> {
+    if (!connection.target) {
+      throw new UserFacingError(`机器人「${connection.name}」尚未配置 Space 或模型去向。`);
+    }
+    const state = await this.getOrLoadState(connection.id);
+    const openVikingApiKey = await this.readOpenVikingApiKey(connection.id).catch(() => undefined);
+    const router = this.getRouter(connection);
+    const prepared = await router.prepare(connection, state, options.conversationKey, options.title, {
+      background: options.background,
+      persistConversation: options.persistConversation,
+      extraLabels: options.extraLabels,
+      ...(openVikingApiKey ? { openVikingApiKey } : {}),
+    });
+    const combinedSignal = options.signal
+      ? AbortSignal.any([this.controller.signal, options.signal])
+      : this.controller.signal;
+    const effectiveTimeoutMs = options.timeoutMs ?? (options.background ? 300_000 : undefined);
+
+    const reply = await this.queue.run(
+      `agent:${prepared.agentId}`,
+      async () => {
+        const api = await this.daemon();
+        const agent = api.agents.ref(prepared.agentId);
+        try {
+          await agent.send(options.prompt, { activeTurnBehavior: "steer" });
+          const result = await waitForTask(
+            agent,
+            combinedSignal,
+            undefined,
+            undefined,
+            undefined,
+            effectiveTimeoutMs,
+          );
+          if (result.status === "idle") {
+            return result.lastMessage?.trim() ?? "";
+          }
+          if (result.status === "error") {
+            throw new UserFacingError(result.error?.trim() || "后台 Agent 执行失败。");
+          }
+          if (result.status === "permission") {
+            throw new UserFacingError("后台任务触发了权限审批，未能自动完成。");
+          }
+          throw new UserFacingError(`后台任务未完成（状态：${result.status}）。`);
+        } finally {
+          if (options.archiveAfterRun) {
+            await (agent as unknown as { archive?: () => Promise<unknown> }).archive?.().catch(() => {});
+          }
+        }
+      },
+      combinedSignal,
+    );
+    return { reply, agentId: prepared.agentId };
+  }
+
   private async runBotPrompt(
     connection: Connection,
     options: {
@@ -1643,47 +2343,42 @@ export class Manager {
       persistConversation?: boolean;
       extraLabels?: Record<string, string>;
       signal?: AbortSignal;
+      timeoutMs?: number;
+      archiveAfterRun?: boolean;
     },
   ): Promise<string> {
-    if (!connection.target) {
-      throw new UserFacingError(`机器人「${connection.name}」尚未配置 Space 或模型去向。`);
+    const res = await this.runBotPromptDetailed(connection, options);
+    return res.reply;
+  }
+
+  private async deliverOutboxRecord(record: OutboundRecord): Promise<{ messageId?: string; uncertain?: boolean }> {
+    const connection = this.registry.get(record.botId);
+    if (!connection || !connection.enabled) {
+      throw new Error("目标机器人不存在或已停用");
     }
-    let state = this.active.get(connection.id)?.state;
-    if (!state) {
-      state = new StateStore(connection.id);
-      await state.load();
+    const entry = this.active.get(connection.id);
+    if (!entry?.adapter) {
+      throw new Error("CHANNEL_NOT_READY: 目标机器人通道尚未连接");
     }
-    const openVikingApiKey = await this.readOpenVikingApiKey(connection.id).catch(() => undefined);
-    const router = new Router(() => this.daemon(), this.makeLogger(connection));
-    const prepared = await router.prepare(connection, state, options.conversationKey, options.title, {
-      background: options.background,
-      persistConversation: options.persistConversation,
-      extraLabels: options.extraLabels,
-      ...(openVikingApiKey ? { openVikingApiKey } : {}),
+    const res = await entry.adapter.sendText({
+      chatId: record.chatId,
+      text: record.payload.text,
+      ...(record.payload.card ? { card: record.payload.card } : {}),
+      ...(record.payload.threadId ? { threadId: record.payload.threadId } : {}),
+      ...(record.payload.replyToId ? { replyToId: record.payload.replyToId } : {}),
     });
-    const combinedSignal = options.signal
-      ? AbortSignal.any([this.controller.signal, options.signal])
-      : this.controller.signal;
-    return this.queue.run(
-      `agent:${prepared.agentId}`,
-      async () => {
-        const api = await this.daemon();
-        const agent = api.agents.ref(prepared.agentId);
-        await agent.send(options.prompt, { activeTurnBehavior: "steer" });
-        const result = await waitForTask(agent, combinedSignal);
-        if (result.status === "idle") {
-          return result.lastMessage?.trim() ?? "";
-        }
-        if (result.status === "error") {
-          throw new UserFacingError(result.error?.trim() || "后台 Agent 执行失败。");
-        }
-        if (result.status === "permission") {
-          throw new UserFacingError("后台任务触发了权限审批，未能自动完成。");
-        }
-        throw new UserFacingError(`后台任务未完成（状态：${result.status}）。`);
-      },
-      combinedSignal,
-    );
+    if (res.uncertain) {
+      return { messageId: res.messageId, uncertain: true };
+    }
+    const transientImages = this.transientOutboxImages.get(record.dedupeKey);
+    if (transientImages?.length) {
+      this.transientOutboxImages.delete(record.dedupeKey);
+      await deliverCollectedImages(entry.adapter, { chatId: record.chatId, threadId: record.payload.threadId }, transientImages, {
+        signal: this.controller.signal,
+        log: this.makeLogger(connection),
+      });
+    }
+    return { messageId: res.messageId };
   }
 
   private async deliverOutboundText(
@@ -1691,7 +2386,26 @@ export class Manager {
     explicitChatId: string | null,
     text: string,
     card?: OutboundCard,
-  ): Promise<{ delivered: boolean; chatId: string | null; messageId?: string }> {
+    options?: {
+      source?: OutboundSource;
+      sourceId?: string | null;
+      sourceName?: string;
+      dedupeKey?: string;
+      skipOutbox?: boolean;
+      isAlert?: boolean;
+      prePreparedText?: string;
+      prePreparedImages?: ExtractedMarkdownImage[];
+    },
+  ): Promise<{
+    delivered: boolean;
+    queued?: boolean;
+    uncertain?: boolean;
+    chatId: string | null;
+    messageId?: string;
+    outboxId?: string;
+    errorClass?: string;
+    error?: string;
+  }> {
     const cleaned = text.trim();
     if (!cleaned) return { delivered: false, chatId: null };
     if (connection.channel === "internal") {
@@ -1702,65 +2416,165 @@ export class Manager {
       }
       return { delivered: true, chatId: null };
     }
-    const entry = this.active.get(connection.id);
-    if (!entry?.adapter) return { delivered: false, chatId: null };
+
+    await this.getOrLoadState(connection.id).catch(() => {});
     const targetChatId = this.resolveTargetChatIdForSchedule(connection, explicitChatId);
-    if (!targetChatId) return { delivered: false, chatId: null };
+    if (!targetChatId) {
+      return { delivered: false, chatId: null, error: "未找到可投递的目标会话" };
+    }
 
     const botCfg = resolveBotConfig(connection.bot);
-    const spacePath = await this.resolveSpacePath(connection).catch(() => botCfg.spacePath ?? null);
-    const prepared = await prepareOutboundImages(cleaned, {
-      baseDir: spacePath,
-      enforceLocalContainment: botCfg.toolPolicy.profile !== "personal_admin",
-      mediaPublisher: this.callbackServer,
-      replaceInlineWithLink: true,
-      stripUnresolved: true,
-    });
-    const textForSend = prepared.text.trim() || (prepared.images.length > 0 ? "图片已发送。" : cleaned);
+    let textForSend: string;
+    let imagesToDeliver: ExtractedMarkdownImage[];
+    if (options?.prePreparedText !== undefined && options?.prePreparedImages !== undefined) {
+      textForSend = options.prePreparedText.trim() || (options.prePreparedImages.length > 0 ? "图片已发送。" : cleaned);
+      imagesToDeliver = options.prePreparedImages;
+    } else if (options?.isAlert) {
+      textForSend = cleaned;
+      imagesToDeliver = [];
+    } else {
+      const spacePath = await this.resolveSpacePath(connection).catch(() => botCfg.spacePath ?? null);
+      const prepared = await prepareOutboundImages(cleaned, {
+        baseDir: spacePath,
+        enforceLocalContainment: botCfg.toolPolicy.profile !== "personal_admin",
+        mediaPublisher: this.callbackServer,
+        replaceInlineWithLink: true,
+        stripUnresolved: true,
+      });
+      textForSend = prepared.text.trim() || (prepared.images.length > 0 ? "图片已发送。" : cleaned);
+      imagesToDeliver = prepared.images;
+    }
     const safeText = (await redactOutboundText(textForSend, botCfg.dlp)).text;
 
-    const res = await entry.adapter.sendText({
-      chatId: targetChatId,
-      text: safeText,
-      ...(card ? { card } : {}),
-    });
-    if (prepared.images.length > 0) {
-      await deliverCollectedImages(
-        entry.adapter,
-        { chatId: targetChatId },
-        prepared.images,
-        { signal: this.controller.signal, log: this.makeLogger(connection) },
-      );
+    // Direct delivery path (strictly anti-recursive for owner alerts or explicit skipOutbox)
+    if (options?.skipOutbox || options?.isAlert) {
+      const entry = this.active.get(connection.id);
+      if (!entry?.adapter) {
+        return { delivered: false, chatId: targetChatId, error: "目标机器人通道尚未连接" };
+      }
+      try {
+        const res = await entry.adapter.sendText({
+          chatId: targetChatId,
+          text: safeText,
+          ...(card ? { card } : {}),
+        });
+        if (res.uncertain) {
+          return {
+            delivered: false,
+            uncertain: true,
+            chatId: targetChatId,
+            messageId: res.messageId,
+            error: "投递结果不确定（uncertain）",
+          };
+        }
+        if (imagesToDeliver.length > 0) {
+          await deliverCollectedImages(entry.adapter, { chatId: targetChatId }, imagesToDeliver, {
+            signal: this.controller.signal,
+            log: this.makeLogger(connection),
+          });
+        }
+        return { delivered: true, chatId: targetChatId, messageId: res.messageId };
+      } catch (err) {
+        return {
+          delivered: false,
+          chatId: targetChatId,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
     }
-    return { delivered: true, chatId: targetChatId, messageId: res.messageId };
+
+    // Unified Outbox path: persist to SQLite before send, classify errors, retry transient, DLQ & alert owner
+    const source: OutboundSource = options?.source ?? "studio";
+    const dedupeKey =
+      options?.dedupeKey || `${source}:${options?.sourceId ?? connection.id}:${targetChatId}:${randomUUID().slice(0, 12)}`;
+    if (imagesToDeliver.length > 0) {
+      this.transientOutboxImages.set(dedupeKey, imagesToDeliver);
+    }
+    let keepTransientImages = false;
+    try {
+      const { record } = await this.outbox.enqueueAndDeliver({
+        dedupeKey,
+        source,
+        sourceId: options?.sourceId ?? null,
+        sourceName: options?.sourceName ?? connection.name,
+        botId: connection.id,
+        channel: connection.channel,
+        chatId: targetChatId,
+        text: safeText,
+        ...(card ? { card } : {}),
+      });
+      if (record.status === "delivered" || record.status === "replayed") {
+        return {
+          delivered: true,
+          chatId: targetChatId,
+          messageId: record.providerMsgId ?? undefined,
+          outboxId: record.id,
+        };
+      }
+      if (record.status === "uncertain") {
+        return {
+          delivered: false,
+          uncertain: true,
+          chatId: targetChatId,
+          messageId: record.providerMsgId ?? undefined,
+          outboxId: record.id,
+          error: record.lastError ?? "投递状态不确定（uncertain）",
+        };
+      }
+      if (record.status === "pending" || record.status === "retry") {
+        keepTransientImages = true;
+        return {
+          delivered: false,
+          queued: true,
+          chatId: targetChatId,
+          outboxId: record.id,
+          error: record.lastError ?? "已入队等待通道恢复或退避重试",
+        };
+      }
+      return {
+        delivered: false,
+        chatId: targetChatId,
+        outboxId: record.id,
+        errorClass: record.errorClass ?? undefined,
+        error: record.lastError ?? "消息投递失败并已转入死信队列",
+      };
+    } finally {
+      if (!keepTransientImages) {
+        this.transientOutboxImages.delete(dedupeKey);
+      }
+    }
   }
 
   private resolveTargetChatIdForSchedule(connection: Connection, explicitChatId: string | null): string | null {
-    const entry = this.active.get(connection.id);
-    if (!entry?.adapter) return null;
-    const state = entry.state.get();
-    let trimmedExplicit = explicitChatId?.trim() || "";
-    if (trimmedExplicit.startsWith("playground:")) {
-      trimmedExplicit = "";
-    } else if (trimmedExplicit.startsWith("dm:") || trimmedExplicit.startsWith("group:")) {
-      trimmedExplicit = extractChatIdFromConvKey(trimmedExplicit) ?? "";
+    // 1. Explicit target: strictly idempotent channel normalization (never double-strip `group:`!)
+    const normalizedExplicit = normalizeChannelTarget(connection.channel, explicitChatId);
+    if (normalizedExplicit) return normalizedExplicit;
+
+    // 2. Owner DM / recent DM fallback only — NEVER silently drift into an unrelated recent group chat!
+    const state = this.active.get(connection.id)?.state.get() ?? this.loadedStates.get(connection.id)?.get();
+    const ownerChat = normalizeChannelTarget(connection.channel, state?.ownerChatId);
+    if (ownerChat && !isGroupTarget(connection.channel, ownerChat)) {
+      return ownerChat;
     }
-    const isBrokenBarePrefix =
-      trimmedExplicit === "user" || trimmedExplicit === "group" || trimmedExplicit === "c2c";
-    let targetChatId = (!isBrokenBarePrefix && trimmedExplicit) || state.ownerChatId || null;
-    if (!targetChatId) {
-      const recentDm = Object.entries(state.conversations)
-        .filter(([key]) => key.startsWith("dm:"))
-        .sort((a, b) => b[1].updatedAt - a[1].updatedAt)[0];
-      if (recentDm) targetChatId = extractChatIdFromConvKey(recentDm[0]);
+
+    if (connection.channel === "weixin") {
+      const wxOwner = normalizeChannelTarget("weixin", connection.ownerUserId);
+      if (wxOwner && !isGroupTarget("weixin", wxOwner)) {
+        return wxOwner;
+      }
     }
-    if (!targetChatId) {
-      const recentGroup = Object.entries(state.conversations)
-        .filter(([key]) => key.startsWith("group:"))
-        .sort((a, b) => b[1].updatedAt - a[1].updatedAt)[0];
-      if (recentGroup) targetChatId = extractChatIdFromConvKey(recentGroup[0]);
+
+    const recentDm = Object.entries(state?.conversations ?? {})
+      .filter(([key]) => key.startsWith("dm:"))
+      .sort((a, b) => b[1].updatedAt - a[1].updatedAt)[0];
+    if (recentDm) {
+      const dmTarget = normalizeChannelTarget(connection.channel, recentDm[0]);
+      if (dmTarget && !isGroupTarget(connection.channel, dmTarget)) {
+        return dmTarget;
+      }
     }
-    return targetChatId;
+
+    return null;
   }
 
   private async handleCardCallbackAction(spec: CardActionSpec, ctx: CallbackContext): Promise<void> {
@@ -1828,198 +2642,342 @@ export class Manager {
     return this.memoryService.consolidateMemory(id);
   }
 
-  private async executeSchedule(entry: ScheduleEntry): Promise<ScheduleRunOutcome> {
+  private async executeSchedule(entry: ScheduleEntry, meta?: ScheduleExecutionMeta): Promise<ScheduleRunOutcome> {
     const connection = this.registry.get(entry.connectionId);
     if (!connection || !connection.enabled) {
       return { status: "skipped", detail: "机器人不存在或已停用" };
     }
 
-    if (entry.kind === "memory_consolidate") {
-      const result = await this.consolidateMemory(connection.id);
-      return { status: result.ok ? "ok" : "error", delivered: false, detail: result.summary, preview: result.summary };
-    }
+    const runId = meta?.runId || randomUUID().slice(0, 12);
+    const outboxDedupeBase = meta?.slotKey ? `sched:${meta.slotKey}` : `sched:${entry.id}:${runId}`;
 
-    const botCfg = resolveBotConfig(connection.bot);
-    const tz = entry.trigger.type === "cron" ? entry.trigger.timezone : botCfg.memory.timezone;
-    const triggerTime = this.formatLocalTimestamp(tz);
-    const actionUrl = this.paseoUrlForAgent(this.latestBotAgentId(connection.id));
+    try {
+      if (entry.kind === "memory_consolidate") {
+        const result = await this.consolidateMemory(connection.id);
+        return { status: result.ok ? "ok" : "error", delivered: false, detail: result.summary, preview: result.summary };
+      }
 
-    if (entry.kind === "reminder_text") {
-      const text = entry.payload.trim() || `⏰ 定时提醒：${entry.name}`;
-      const cardTitle = `⏰ 定时提醒 · ${entry.name}`;
+      const botCfg = resolveBotConfig(connection.bot);
+      const tz = entry.trigger.type === "cron" ? entry.trigger.timezone : botCfg.memory.timezone;
+      const triggerTime = this.formatLocalTimestamp(tz);
+      const actionUrl = this.paseoUrlForAgent(this.latestBotAgentId(connection.id));
+      await this.getOrLoadState(connection.id).catch(() => {});
       const targetChatId = this.resolveTargetChatIdForSchedule(connection, entry.chatId);
-      const adapter = this.active.get(connection.id)?.adapter;
-      const actions: OutboundCardAction[] = [];
-      let groupId: string | null = null;
-      if (targetChatId && adapter?.capabilities.interactiveCards && this.callbackServer.active) {
-        groupId = this.callbackServer.createGroupId();
-        const expectedUserId = targetChatId.startsWith("user:") ? targetChatId.slice("user:".length) : undefined;
-        const ackReg = this.callbackServer.registerAction(groupId, {
-          kind: "reminder_ack",
-          connectionId: connection.id,
-          chatId: targetChatId,
-          expectedUserId,
-          scheduleName: entry.name,
-          cardTitle,
-          cardBody: text,
-          actionUrl,
-        });
-        const snoozeReg = this.callbackServer.registerAction(groupId, {
-          kind: "reminder_snooze",
-          connectionId: connection.id,
-          chatId: targetChatId,
-          expectedUserId,
-          scheduleName: entry.name,
-          reminderText: text,
-          snoozeMinutes: 10,
-          cardTitle,
-          cardBody: text,
-          actionUrl,
-        });
-        if (ackReg) {
-          actions.push({
-            id: "ack_reminder",
-            label: "✅ 已收到",
-            style: "primary",
-            callbackUrl: ackReg.callbackUrl,
-            extra: ackReg.extra,
-            clickedLabel: "已收到",
-          });
-        }
-        if (snoozeReg) {
-          actions.push({
-            id: "snooze_10m",
-            label: "⏰ 10分钟后再提醒",
-            style: "secondary",
-            callbackUrl: snoozeReg.callbackUrl,
-            extra: snoozeReg.extra,
-            clickedLabel: "已延后10分钟",
-          });
-        }
-      }
 
-      const result = await this.deliverOutboundText(connection, entry.chatId, text, {
-        kind: "reminder",
-        title: cardTitle,
-        fields: [
-          { label: "机器人", value: connection.name },
-          { label: "触发时间", value: triggerTime },
-        ],
-        ...(actions.length ? { actions, mutuallyExclusive: true } : {}),
-        ...(actionUrl ? { actionUrl, actionLabel: "在 Paseo 中打开" } : {}),
-        footer: "Paseo Bot 定时调度",
-      });
-      if (groupId && result.messageId) {
-        this.callbackServer.attachMessageId(groupId, result.messageId);
-      }
-      const safePreview = (await redactOutboundText(text, botCfg.dlp)).text.slice(0, 200);
-      return {
-        status: result.delivered ? "ok" : "error",
-        delivered: result.delivered,
-        detail: result.delivered
-          ? `提醒已送达${result.chatId ? `（${result.chatId}）` : ""}`
-          : "未找到可投递的目标会话（请在定时任务中选择目标会话，或先发起一次私聊）",
-        preview: safePreview,
+      const emitMissingTargetAlert = async (): Promise<void> => {
+        await this.alerts
+          .emit({
+            dedupeKey: `schedule_no_target:${entry.id}`,
+            severity: "warning",
+            category: "delivery_failed",
+            title: `定时任务缺少目标会话 · ${entry.name}`,
+            detail: `定时任务「${entry.name}」执行完成但未找到可投递的目标会话（chatId=${entry.chatId ?? "未指定"}）。`,
+            playbookHint: "请在控制台编辑该定时任务并显式指定目标会话，或先私聊对应机器人建立主人会话。",
+            sourceBotId: connection.id,
+            sourceBotName: connection.name,
+            sourceChatId: entry.chatId,
+          })
+          .catch(() => {});
       };
-    }
 
-    if (entry.kind === "heartbeat") {
-      const spacePath = await this.resolveSpacePath(connection);
-      const heartbeatFile = spacePath ? await readFile(join(spacePath, "HEARTBEAT.md"), "utf8").catch(() => "") : "";
-      const instructions = entry.payload.trim() || heartbeatFile.trim() || "检查近期状态；如一切正常请严格回复 HEARTBEAT_OK。";
-      const reply = await this.runBotPrompt(connection, {
-        prompt: `[定时心跳巡检 · ${entry.name}]\n\n${instructions}\n\n若没有需要通知用户的异常或待办，请严格只回复 HEARTBEAT_OK。`,
-        conversationKey: `heartbeat:${entry.id}`,
-        title: `心跳 · ${entry.name}`,
+      if (entry.kind === "reminder_text") {
+        const text = entry.payload.trim() || `⏰ 定时提醒：${entry.name}`;
+        const cardTitle = `⏰ 定时提醒 · ${entry.name}`;
+        const adapter = this.active.get(connection.id)?.adapter;
+        const actions: OutboundCardAction[] = [];
+        let groupId: string | null = null;
+        if (targetChatId && adapter?.capabilities.interactiveCards && this.callbackServer.active) {
+          groupId = this.callbackServer.createGroupId();
+          const expectedUserId = targetChatId.startsWith("user:") ? targetChatId.slice("user:".length) : undefined;
+          const ackReg = this.callbackServer.registerAction(groupId, {
+            kind: "reminder_ack",
+            connectionId: connection.id,
+            chatId: targetChatId,
+            expectedUserId,
+            scheduleName: entry.name,
+            cardTitle,
+            cardBody: text,
+            actionUrl,
+          });
+          const snoozeReg = this.callbackServer.registerAction(groupId, {
+            kind: "reminder_snooze",
+            connectionId: connection.id,
+            chatId: targetChatId,
+            expectedUserId,
+            scheduleName: entry.name,
+            reminderText: text,
+            snoozeMinutes: 10,
+            cardTitle,
+            cardBody: text,
+            actionUrl,
+          });
+          if (ackReg) {
+            actions.push({
+              id: "ack_reminder",
+              label: "✅ 已收到",
+              style: "primary",
+              callbackUrl: ackReg.callbackUrl,
+              extra: ackReg.extra,
+              clickedLabel: "已收到",
+            });
+          }
+          if (snoozeReg) {
+            actions.push({
+              id: "snooze_10m",
+              label: "⏰ 10分钟后再提醒",
+              style: "secondary",
+              callbackUrl: snoozeReg.callbackUrl,
+              extra: snoozeReg.extra,
+              clickedLabel: "已延后10分钟",
+            });
+          }
+        }
+
+        const result = await this.deliverOutboundText(
+          connection,
+          entry.chatId,
+          text,
+          {
+            kind: "reminder",
+            title: cardTitle,
+            fields: [
+              { label: "机器人", value: connection.name },
+              { label: "触发时间", value: triggerTime },
+            ],
+            ...(actions.length ? { actions, mutuallyExclusive: true } : {}),
+            ...(actionUrl ? { actionUrl, actionLabel: "在 Paseo 中打开" } : {}),
+            footer: "Paseo Bot 定时调度",
+          },
+          {
+            source: "schedule",
+            sourceId: entry.id,
+            sourceName: entry.name,
+            dedupeKey: outboxDedupeBase,
+          },
+        );
+        if (groupId && result.messageId) {
+          this.callbackServer.attachMessageId(groupId, result.messageId);
+        }
+        const safePreview = (await redactOutboundText(text, botCfg.dlp)).text.slice(0, 200);
+        if (result.delivered) {
+          return {
+            status: "ok",
+            delivered: true,
+            detail: `提醒已送达${result.chatId ? `（${result.chatId}）` : ""}`,
+            preview: safePreview,
+          };
+        }
+        if (result.queued) {
+          return {
+            status: "ok",
+            delivered: false,
+            detail: `通道暂未就绪，已写入持久化出站队列等待自动送达（${result.outboxId ?? "-"}）`,
+            preview: safePreview,
+          };
+        }
+        if (!result.chatId) await emitMissingTargetAlert();
+        return {
+          status: "error",
+          delivered: false,
+          errorClass: result.uncertain ? "AMBIGUOUS" : (result.errorClass ?? null),
+          detail:
+            result.error ||
+            "未找到可投递的目标会话（请在定时任务中选择目标会话，或先发起一次私聊）",
+          preview: safePreview,
+        };
+      }
+
+      if (entry.kind === "heartbeat") {
+        const spacePath = await this.resolveSpacePath(connection);
+        const heartbeatFile = spacePath ? await readFile(join(spacePath, "HEARTBEAT.md"), "utf8").catch(() => "") : "";
+        const instructions =
+          entry.payload.trim() || heartbeatFile.trim() || "检查近期状态；如一切正常请严格回复 HEARTBEAT_OK。";
+        const { reply, agentId } = await this.runBotPromptDetailed(connection, {
+          prompt: `[定时心跳巡检 · ${entry.name}]\n\n${instructions}\n\n若没有需要通知用户的异常或待办，请严格只回复 HEARTBEAT_OK。`,
+          conversationKey: `heartbeat:${entry.id}:${runId}`,
+          title: `心跳 · ${entry.name}`,
+          background: true,
+          persistConversation: false,
+          timeoutMs: 120_000,
+          archiveAfterRun: true,
+          ...(targetChatId ? { extraLabels: { [TARGET_CHAT_LABEL]: targetChatId } } : {}),
+        });
+        if (!reply || /^HEARTBEAT_OK\b/i.test(reply.trim())) {
+          return {
+            status: "ok",
+            delivered: false,
+            agentId,
+            detail: "HEARTBEAT_OK（一切正常，未打扰用户）",
+            preview: "HEARTBEAT_OK",
+          };
+        }
+        const delivery = await this.deliverOutboundText(
+          connection,
+          entry.chatId,
+          reply,
+          {
+            kind: "alert",
+            title: `🩺 心跳巡检提醒 · ${entry.name}`,
+            fields: [
+              { label: "机器人", value: connection.name },
+              { label: "巡检时间", value: triggerTime },
+            ],
+            ...(actionUrl ? { actionUrl, actionLabel: "在 Paseo 中查看" } : {}),
+            footer: "Paseo Bot 心跳巡检",
+          },
+          {
+            source: "schedule",
+            sourceId: entry.id,
+            sourceName: entry.name,
+            dedupeKey: outboxDedupeBase,
+          },
+        );
+        const safePreview = (await redactOutboundText(reply, botCfg.dlp)).text.slice(0, 200);
+        if (delivery.delivered) {
+          return { status: "ok", delivered: true, agentId, detail: "检测到需关注事项并已送达", preview: safePreview };
+        }
+        if (delivery.queued) {
+          return {
+            status: "ok",
+            delivered: false,
+            agentId,
+            detail: `巡检发现待关注事项，已入站出站队列等待自动送达（${delivery.outboxId ?? "-"}）`,
+            preview: safePreview,
+          };
+        }
+        if (!delivery.chatId) await emitMissingTargetAlert();
+        return {
+          status: "error",
+          delivered: false,
+          agentId,
+          errorClass: delivery.uncertain ? "AMBIGUOUS" : (delivery.errorClass ?? null),
+          detail:
+            delivery.error || "巡检发现待关注事项，但未能送达目标会话（请检查目标会话或通道状态）",
+          preview: safePreview,
+        };
+      }
+
+      // agent_prompt — isolated per-run session with hard 5-minute timeout & auto-archive cleanup
+      const convKey = `schedule:${entry.id}:${runId}`;
+      const promptText = entry.payload.trim() || entry.name;
+      const { reply, agentId } = await this.runBotPromptDetailed(connection, {
+        prompt: `[定时任务 · ${entry.name}]\n\n${promptText}`,
+        conversationKey: convKey,
+        title: `定时 · ${entry.name}`,
         background: true,
         persistConversation: false,
+        timeoutMs: 300_000,
+        archiveAfterRun: true,
+        ...(targetChatId ? { extraLabels: { [TARGET_CHAT_LABEL]: targetChatId } } : {}),
       });
-      if (!reply || /^HEARTBEAT_OK\b/i.test(reply.trim())) {
-        return { status: "ok", delivered: false, detail: "HEARTBEAT_OK（一切正常，未打扰用户）", preview: "HEARTBEAT_OK" };
+      // Code-level fact check (recorded when im_card_send delivered or queued) runs BEFORE empty-reply check
+      const cardAlreadySent =
+        this.sentCardSessions.has(`agent:${agentId}`) ||
+        this.sentCardSessions.has(`conv:${connection.id}:${convKey}`) ||
+        /^CARD_SENT\b/i.test(reply.trim());
+      if (cardAlreadySent) {
+        return {
+          status: "ok",
+          delivered: true,
+          agentId,
+          detail: `定时任务已通过富卡片送达${targetChatId ? `（${targetChatId}）` : ""}`,
+          preview: reply.trim().slice(0, 200),
+        };
       }
-      const delivery = await this.deliverOutboundText(connection, entry.chatId, reply, {
-        kind: "alert",
-        title: `🩺 心跳巡检提醒 · ${entry.name}`,
-        fields: [
-          { label: "机器人", value: connection.name },
-          { label: "巡检时间", value: triggerTime },
-        ],
-        ...(actionUrl ? { actionUrl, actionLabel: "在 Paseo 中查看" } : {}),
-        footer: "Paseo Bot 心跳巡检",
+      if (!reply) {
+        return { status: "ok", delivered: false, agentId, detail: "定时 Agent 任务已完成（无输出内容）", preview: "" };
+      }
+
+      const shareUrlMatch = /https?:\/\/[^\s)>"'\]`]+\/(?:report|s)\/[A-Za-z0-9_-]+/.exec(reply);
+      const cardActionUrl = shareUrlMatch?.[0] ?? actionUrl;
+      const cardActionLabel = shareUrlMatch ? "查看完整报告" : "在 Paseo 中查看";
+      const spacePath = await this.resolveSpacePath(connection).catch(() => botCfg.spacePath ?? null);
+      // Single-pass image hosting: extract cover image AND prepared body once, eliminating duplicate disk writes
+      const prepared = await prepareOutboundImages(reply, {
+        baseDir: spacePath,
+        enforceLocalContainment: botCfg.toolPolicy.profile !== "personal_admin",
+        mediaPublisher: this.callbackServer,
+        replaceInlineWithLink: true,
+        stripUnresolved: true,
       });
+      const firstCover = prepared.images[0];
+      const delivery = await this.deliverOutboundText(
+        connection,
+        entry.chatId,
+        reply,
+        {
+          kind: "notice",
+          ...(shareUrlMatch || firstCover ? { style: "action_card" as const } : {}),
+          title: `🗓️ ${entry.name}`,
+          ...(firstCover?.hostedUrl
+            ? { coverImageUrl: firstCover.hostedUrl }
+            : firstCover?.kind === "remote"
+              ? { coverImageUrl: firstCover.source }
+              : firstCover?.kind === "local"
+                ? { coverImagePath: firstCover.source }
+                : {}),
+          fields: [
+            { label: "机器人", value: connection.name },
+            { label: "完成时间", value: triggerTime },
+          ],
+          ...(cardActionUrl ? { actionUrl: cardActionUrl, actionLabel: cardActionLabel } : {}),
+          footer: "Paseo Bot 定时任务",
+        },
+        {
+          source: "schedule",
+          sourceId: entry.id,
+          sourceName: entry.name,
+          dedupeKey: outboxDedupeBase,
+          prePreparedText: prepared.text,
+          prePreparedImages: prepared.images,
+        },
+      );
       const safePreview = (await redactOutboundText(reply, botCfg.dlp)).text.slice(0, 200);
+      if (delivery.delivered) {
+        return {
+          status: "ok",
+          delivered: true,
+          agentId,
+          detail: `定时任务执行完成并已送达${delivery.chatId ? `（${delivery.chatId}）` : ""}`,
+          preview: safePreview,
+        };
+      }
+      if (delivery.queued) {
+        return {
+          status: "ok",
+          delivered: false,
+          agentId,
+          detail: `定时任务已完成，通道暂未就绪已写入出站队列等待自动送达（${delivery.outboxId ?? "-"}）`,
+          preview: safePreview,
+        };
+      }
+      if (!delivery.chatId) await emitMissingTargetAlert();
       return {
-        status: delivery.delivered ? "ok" : "error",
-        delivered: delivery.delivered,
-        detail: delivery.delivered
-          ? "检测到需关注事项并已送达"
-          : "巡检发现待关注事项，但未能送达目标会话（请检查目标会话或通道状态）",
+        status: "error",
+        delivered: false,
+        agentId,
+        errorClass: delivery.uncertain ? "AMBIGUOUS" : (delivery.errorClass ?? null),
+        detail:
+          delivery.error || "AI 已生成汇报内容，但未能送达目标会话（请检查目标会话或通道状态）",
         preview: safePreview,
       };
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
+      await this.alerts
+        .emit({
+          dedupeKey: `schedule_exec:${entry.id}`,
+          severity: "warning",
+          category: "schedule_failed",
+          title: `定时任务执行异常 · ${entry.name}`,
+          detail: errMsg,
+          playbookHint: "请检查定时任务 Prompt、模型提供方与 Paseo Daemon 状态，可在控制台查看运行详情。",
+          sourceBotId: connection.id,
+          sourceBotName: connection.name,
+          sourceChatId: entry.chatId,
+        })
+        .catch(() => {});
+      throw error;
     }
-
-    // agent_prompt
-    const targetChatId = this.resolveTargetChatIdForSchedule(connection, entry.chatId);
-    const promptText = entry.payload.trim() || entry.name;
-    const reply = await this.runBotPrompt(connection, {
-      prompt: `[定时任务 · ${entry.name}]\n\n${promptText}`,
-      conversationKey: `schedule:${entry.id}`,
-      title: `定时 · ${entry.name}`,
-      background: true,
-      persistConversation: false,
-      ...(targetChatId ? { extraLabels: { [TARGET_CHAT_LABEL]: targetChatId } } : {}),
-    });
-    if (!reply) {
-      return { status: "ok", delivered: false, detail: "定时 Agent 任务已完成（无输出内容）", preview: "" };
-    }
-    // If the agent already sent a rich cover card directly via `im_card_send` and replied CARD_SENT, do not duplicate.
-    if (/^CARD_SENT\b/i.test(reply.trim())) {
-      return {
-        status: "ok",
-        delivered: true,
-        detail: `定时任务已通过富卡片送达${targetChatId ? `（${targetChatId}）` : ""}`,
-        preview: reply.trim().slice(0, 200),
-      };
-    }
-    const shareUrlMatch = /https?:\/\/[^\s)>"'\]`]+\/s\/[A-Za-z0-9_-]+/.exec(reply);
-    const cardActionUrl = shareUrlMatch?.[0] ?? actionUrl;
-    const cardActionLabel = shareUrlMatch ? "查看完整报告" : "在 Paseo 中查看";
-    const spacePath = await this.resolveSpacePath(connection).catch(() => botCfg.spacePath ?? null);
-    const preImages = await prepareOutboundImages(reply, {
-      baseDir: spacePath,
-      enforceLocalContainment: botCfg.toolPolicy.profile !== "personal_admin",
-      mediaPublisher: this.callbackServer,
-      replaceInlineWithLink: false,
-      stripUnresolved: false,
-    });
-    const firstCover = preImages.images[0];
-    const delivery = await this.deliverOutboundText(connection, entry.chatId, reply, {
-      kind: "notice",
-      ...(shareUrlMatch || firstCover ? { style: "action_card" as const } : {}),
-      title: `🗓️ ${entry.name}`,
-      ...(firstCover?.hostedUrl
-        ? { coverImageUrl: firstCover.hostedUrl }
-        : firstCover?.kind === "remote"
-          ? { coverImageUrl: firstCover.source }
-          : firstCover?.kind === "local"
-            ? { coverImagePath: firstCover.source }
-            : {}),
-      fields: [
-        { label: "机器人", value: connection.name },
-        { label: "完成时间", value: triggerTime },
-      ],
-      ...(cardActionUrl ? { actionUrl: cardActionUrl, actionLabel: cardActionLabel } : {}),
-      footer: "Paseo Bot 定时任务",
-    });
-    const safePreview = (await redactOutboundText(reply, botCfg.dlp)).text.slice(0, 200);
-    return {
-      status: delivery.delivered ? "ok" : "error",
-      delivered: delivery.delivered,
-      detail: delivery.delivered
-        ? `定时任务执行完成并已送达${delivery.chatId ? `（${delivery.chatId}）` : ""}`
-        : "AI 已生成汇报内容，但未能送达目标会话（请检查目标会话或通道状态）",
-      preview: safePreview,
-    };
   }
 
   /** Send a structured rich card (with optional cover image & jump action URL) proactively from a bot. */
@@ -2085,11 +3043,7 @@ export class Manager {
       throw new UserFacingError(`机器人「${connection.name}」尚未关联 Space 与模型，请先完成基础绑定。`);
     }
     const startedAt = Date.now();
-    let state = this.active.get(connection.id)?.state;
-    if (!state) {
-      state = new StateStore(connection.id);
-      await state.load();
-    }
+    const state = await this.getOrLoadState(connection.id);
     const convKey = "playground:main";
     if (input.reset) {
       await state.mutate((draft) => {
@@ -2097,7 +3051,7 @@ export class Manager {
       });
     }
     const openVikingApiKey = await this.readOpenVikingApiKey(connection.id).catch(() => undefined);
-    const router = new Router(() => this.daemon(), this.makeLogger(connection));
+    const router = this.getRouter(connection);
     const prepared = await router.prepare(connection, state, convKey, `${connection.name} 试聊`, {
       background: false,
       persistConversation: true,
@@ -2165,14 +3119,10 @@ export class Manager {
     if (!connection.target) {
       throw new UserFacingError(`机器人「${connection.name}」尚未关联 Space 与模型，请先选择 Space 和模型。`);
     }
-    let state = this.active.get(connection.id)?.state;
-    if (!state) {
-      state = new StateStore(connection.id);
-      await state.load();
-    }
+    const state = await this.getOrLoadState(connection.id);
     const convKey = "playground:main";
     const openVikingApiKey = await this.readOpenVikingApiKey(connection.id).catch(() => undefined);
-    const router = new Router(() => this.daemon(), this.makeLogger(connection));
+    const router = this.getRouter(connection);
     const prepared = await router.prepare(connection, state, convKey, `${connection.name} 对话`, {
       background: false,
       persistConversation: true,
@@ -2399,5 +3349,165 @@ export class Manager {
     const info = await this.consoleServer.saveConfigAndReload(input);
     this.emitChange("console_config_saved", null);
     return info;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Unified Outbox Dead-Letter & Owner Alert Incident Operations
+  // ---------------------------------------------------------------------------
+
+  listOutbox(options?: { botId?: string; status?: string | OutboundStatus[]; limit?: number }): {
+    items: OutboundRecord[];
+  } {
+    const rawStatus = options?.status;
+    const status: OutboundStatus | OutboundStatus[] | undefined = Array.isArray(rawStatus)
+      ? rawStatus
+      : typeof rawStatus === "string" && rawStatus.trim()
+        ? rawStatus.includes(",")
+          ? (rawStatus
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean) as OutboundStatus[])
+          : (rawStatus.trim() as OutboundStatus)
+        : undefined;
+    return {
+      items: this.runtimeDb.listOutbound({
+        ...(options?.botId ? { botId: options.botId } : {}),
+        ...(status ? { status } : {}),
+        limit: options?.limit ?? 30,
+      }),
+    };
+  }
+
+  async replayOutbox(
+    id: string,
+    options?: { targetChatId?: string },
+  ): Promise<{ ok: boolean; record: OutboundRecord | null; detail: string }> {
+    const existing = this.runtimeDb.getOutbound(id);
+    const normalizedTarget =
+      options?.targetChatId && existing
+        ? (normalizeChannelTarget(existing.channel, options.targetChatId) ?? options.targetChatId.trim())
+        : options?.targetChatId?.trim();
+    const res = await this.outbox.replay(id, normalizedTarget ? { targetChatId: normalizedTarget } : undefined);
+    if (res.ok && existing && normalizedTarget && normalizedTarget !== existing.chatId) {
+      const note = `死信记录 ${existing.id} 已改道重发至 ${normalizedTarget}`;
+      if (this.runtimeDb.countUnresolvedOutbound(existing.botId, normalizedTarget, ["dead_letter"]) === 0) {
+        await this.alerts.resolveByPrefix(`outbox_dlq:${existing.botId}:${normalizedTarget}:`, note).catch(() => {});
+      }
+      if (this.runtimeDb.countUnresolvedOutbound(existing.botId, normalizedTarget, ["uncertain"]) === 0) {
+        await this.alerts
+          .resolveByPrefix(`outbox_uncertain:${existing.botId}:${normalizedTarget}:`, note)
+          .catch(() => {});
+      }
+    }
+    this.emitChange("outbox_replayed", res.record?.botId ?? null);
+    return {
+      ok: res.ok,
+      record: res.record,
+      detail: res.ok
+        ? `重发成功${res.messageId ? `（msgId=${res.messageId}）` : ""}`
+        : (res.error ?? "重发失败"),
+    };
+  }
+
+  async forwardOutboxToOwner(id: string): Promise<{ ok: boolean; detail: string }> {
+    const sink = (await this.resolvePrimaryAlertSink()) ?? (await this.listFallbackAlertSinks())[0] ?? null;
+    if (!sink) {
+      return { ok: false, detail: "未找到可用的主人私聊接收通道，请检查知音楼或其他 IM 机器人连接状态。" };
+    }
+    const sinkConn = this.registry.get(sink.botId);
+    if (!sinkConn || !sinkConn.enabled || sinkConn.channel === "internal") {
+      return { ok: false, detail: "主人私聊接收机器人不可用。" };
+    }
+    const res = await this.outbox.forward(id, async (record) => {
+      const srcBotName = this.registry.get(record.botId)?.name ?? record.botId;
+      const forwardText = [
+        `📮 死信内容转发 · ${record.sourceName || record.source}`,
+        `原目标：${srcBotName} / ${record.chatId}`,
+        `失败原因：${record.lastError || record.errorClass || "未知"}`,
+        "",
+        record.payload.text,
+      ].join("\n");
+      const delivered = await this.deliverOutboundText(
+        sinkConn,
+        sink.chatId,
+        forwardText,
+        {
+          kind: "notice",
+          style: "action_card",
+          title: `📮 死信转发 · ${record.sourceName || srcBotName}`,
+          fields: [
+            { label: "原机器人", value: srcBotName },
+            { label: "原目标", value: record.chatId },
+          ],
+          footer: `Outbox ${record.id}`,
+        },
+        { skipOutbox: true, isAlert: true },
+      );
+      if (!delivered.delivered) {
+        throw new Error(delivered.error || "发送至主人私聊失败");
+      }
+      return {
+        targetBotId: sink.botId,
+        targetChatId: sink.chatId,
+        messageId: delivered.messageId,
+        detail: `已转发至 ${sink.botName}（${sink.chatId}）`,
+      };
+    });
+    if (res.ok) {
+      if (res.record) this.transientOutboxImages.delete(res.record.dedupeKey);
+      const resolved = await this.alerts
+        .resolveByDeadLetterId(id, `死信记录 ${id} 已转发至主人私聊（${sink.botName}）`, { notify: false })
+        .catch(() => ({ resolvedCount: 0, notifiedCount: 0 }));
+      this.emitChange("outbox_forwarded", res.record?.botId ?? null);
+      if (resolved.resolvedCount > 0) this.emitChange("alerts_changed", res.record?.botId ?? null);
+    }
+    return {
+      ok: res.ok,
+      detail: res.ok ? `已转发至主人私聊（${sink.botName}）` : (res.error ?? "转发失败"),
+    };
+  }
+
+  discardOutbox(id: string): { ok: boolean; record: OutboundRecord | null } {
+    const record = this.outbox.discard(id, "控制台手动丢弃");
+    if (record) {
+      this.transientOutboxImages.delete(record.dedupeKey);
+      void this.alerts
+        .resolveByDeadLetterId(id, `死信记录 ${id} 已在控制台手动丢弃`, { notify: false })
+        .then((r) => {
+          if (r.resolvedCount > 0) this.emitChange("alerts_changed", record.botId);
+        })
+        .catch(() => {});
+      this.emitChange("outbox_discarded", record.botId);
+    }
+    return { ok: Boolean(record), record };
+  }
+
+  listAlerts(options?: { state?: string | AlertState[]; botId?: string; limit?: number }): {
+    alerts: AlertIncidentRecord[];
+  } {
+    const rawState = options?.state;
+    const state: AlertState | AlertState[] | undefined = Array.isArray(rawState)
+      ? rawState
+      : typeof rawState === "string" && rawState.trim()
+        ? rawState.includes(",")
+          ? (rawState
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean) as AlertState[])
+          : (rawState.trim() as AlertState)
+        : undefined;
+    return {
+      alerts: this.runtimeDb.listAlertIncidents({
+        ...(state ? { state } : {}),
+        ...(options?.botId ? { botId: options.botId } : {}),
+        limit: options?.limit ?? 30,
+      }),
+    };
+  }
+
+  ackAlert(id: string): { ok: boolean; alert: AlertIncidentRecord | null } {
+    const alert = this.runtimeDb.ackAlertIncident(id);
+    if (alert) this.emitChange("alert_acked", alert.botId);
+    return { ok: Boolean(alert), alert };
   }
 }

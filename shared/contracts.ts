@@ -873,7 +873,7 @@ export const componentHealthSchema = z
   .object({
     id: z.string(),
     name: z.string(),
-    kind: z.enum(["channel", "openviking", "callback", "console"]),
+    kind: z.enum(["channel", "openviking", "callback", "console", "daemon"]),
     status: z.enum(["healthy", "degraded", "down"]),
     detail: z.string(),
     consecutiveFailures: z.number().int().nonnegative(),
@@ -1014,3 +1014,74 @@ export const paseoPluginControlRpc = defineRpc({
     })
     .strict(),
 });
+
+// ---------------------------------------------------------------------------
+// Outbox Dead-Letter & Owner Alert Incident Read-Only Views
+// ---------------------------------------------------------------------------
+
+/** 统一出站队列与死信只读视图（供控制台、前端与服务端共享）。 */
+export interface OutboundQueueItemView {
+  readonly id: string;
+  readonly dedupeKey: string;
+  readonly source: "schedule" | "webhook" | "card" | "deferred" | "studio";
+  readonly sourceId: string | null;
+  readonly sourceName: string;
+  readonly botId: string;
+  readonly channel: string;
+  readonly chatId: string;
+  readonly status:
+    | "pending"
+    | "sending"
+    | "retry"
+    | "delivered"
+    | "uncertain"
+    | "dead_letter"
+    | "replayed"
+    | "forwarded"
+    | "discarded";
+  readonly errorClass: string | null;
+  readonly errorCode: string | null;
+  readonly lastError: string | null;
+  readonly attempts: number;
+  readonly maxAttempts: number;
+  readonly nextAttemptAt: number;
+  readonly expiresAt: number;
+  readonly providerMsgId: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly payload?: {
+    readonly text: string;
+    readonly threadId?: string;
+    readonly replyToId?: string;
+  };
+  readonly replayAudit?: readonly {
+    readonly action: "replay" | "forward" | "discard";
+    readonly at: number;
+    readonly targetChatId?: string;
+    readonly targetBotId?: string;
+    readonly providerMsgId?: string | null;
+    readonly detail?: string;
+  }[];
+}
+
+/** 主人告警事件只读视图（供控制台、前端与服务端共享）。 */
+export interface AlertIncidentView {
+  readonly id: string;
+  readonly dedupeKey: string;
+  readonly severity: "critical" | "warning" | "info";
+  readonly category: string;
+  readonly botId: string | null;
+  readonly chatId: string | null;
+  readonly title: string;
+  readonly detail: string;
+  readonly playbookHint: string;
+  readonly deadLetterId: string | null;
+  readonly state: "open" | "acked" | "resolved";
+  readonly occurrences: number;
+  readonly lastNotifiedAt: number | null;
+  readonly pendingNotify: boolean;
+  readonly notifiedVia: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly resolvedAt: number | null;
+}

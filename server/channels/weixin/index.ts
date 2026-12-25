@@ -42,6 +42,7 @@ import {
   TYPING_RETRY_DELAY_MS,
   WEIXIN_MAX_CHUNK_CHARS,
   WEIXIN_QR_BASE_URL,
+  WEIXIN_WINDOW_EXPIRED_MESSAGE,
   WeixinApiError,
   WeixinSendError,
   aesEcbPaddedSize,
@@ -90,9 +91,71 @@ export interface WeixinDeps {
   now(): number;
   sleep(ms: number, signal?: AbortSignal): Promise<void>;
   typingKeepaliveMs: number;
+  /** Optional RNG hook in [0, 1) for deterministic Full Jitter tests. */
+  random?: () => number;
+  /** Require a stored context_token before outbound sendText/sendMedia (true in production;
+   * defaults to false only when tests inject a mock `http` transport without opting in). */
+  requireContextToken?: boolean;
 }
 
 const START_RETRY_DELAYS_MS = [1_000, 3_000, 5_000, 10_000, 30_000] as const;
+const START_MAX_RETRIES = 5;
+const MONITOR_MAX_NON_RETRYABLE_FAILURES = 5;
+const STOP_SHUTDOWN_TIMEOUT_MS = 800;
+
+const FENCE_OPEN_RE = /^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$/;
+const FENCE_CLOSE_RE = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/;
+
+/** Remove standalone fenced code block delimiter lines after fence-aware chunking
+ * so raw backtick fences are never sent to WeChat plain-text users. */
+function stripCodeFenceLines(chunk: string): string {
+  const lines = chunk.replace(/\r\n?/g, "\n").split("\n");
+  const out: string[] = [];
+  let activeFence: { char: "`" | "~"; length: number } | null = null;
+  for (const line of lines) {
+    if (activeFence) {
+      const close = FENCE_CLOSE_RE.exec(line);
+      if (close && close[1]![0] === activeFence.char && close[1]!.length >= activeFence.length) {
+        activeFence = null;
+        continue;
+      }
+      out.push(line);
+      continue;
+    }
+    const open = FENCE_OPEN_RE.exec(line);
+    if (open) {
+      const fence = open[1]!;
+      const info = open[2] ?? "";
+      if (!(fence[0] === "`" && info.includes("`"))) {
+        activeFence = { char: fence[0] as "`" | "~", length: fence.length };
+        continue;
+      }
+    }
+    if (FENCE_CLOSE_RE.test(line)) continue;
+    out.push(line);
+  }
+  while (out.length > 0 && out[0]!.trim() === "") out.shift();
+  while (out.length > 0 && out[out.length - 1]!.trim() === "") out.pop();
+  return out.join("\n");
+}
+
+function raceWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
+  if (signal.aborted) return Promise.resolve(undefined);
+  return new Promise<T | undefined>((resolve, reject) => {
+    const onAbort = (): void => resolve(undefined);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
 
 // qrUrl 是「扫码后打开」的落地链接（实测返回 text/html 落地页而非图片）——
 // 本地把它编码成标准二维码 PNG（qrcode.toDataURL）。
@@ -146,7 +209,8 @@ export function createAdapter(
   ctx: AdapterContext<WeixinConnection>,
   overrides: Partial<WeixinDeps> = {},
 ): WeixinAdapter {
-  return new WeixinAdapter(ctx, { ...defaultDeps(ctx), ...overrides });
+  const requireContextToken = overrides.requireContextToken ?? overrides.http === undefined;
+  return new WeixinAdapter(ctx, { ...defaultDeps(ctx), ...overrides, requireContextToken });
 }
 
 const TYPING_SEND_TIMEOUT_MS = 10_000;
@@ -185,7 +249,7 @@ export class WeixinAdapter implements ChannelAdapter {
   constructor(ctx: AdapterContext<WeixinConnection>, deps: WeixinDeps) {
     this.ctx = ctx;
     this.deps = deps;
-    this.state = new WeixinState(join(ctx.dataDir, "weixin-state.json"));
+    this.state = new WeixinState(join(ctx.dataDir, "weixin-state.json"), (msg) => this.ctx.log("warn", msg));
   }
 
   async start(): Promise<void> {
@@ -239,18 +303,29 @@ export class WeixinAdapter implements ChannelAdapter {
     this.monitorLoop = null;
     this.teardownLocal();
     if (local) {
-      const stopSignal = AbortSignal.timeout(5_000);
-      await this.stopTypingFor(null, stopSignal).catch(() => {});
+      const stopController = new AbortController();
+      const stopTimer = setTimeout(() => stopController.abort(), STOP_SHUTDOWN_TIMEOUT_MS);
+      stopTimer.unref?.();
       try {
-        await this.deps.http("ilink/bot/msg/notifystop", { base_info: BASE_INFO }, {
-          timeoutMs: 10_000,
-          signal: AbortSignal.timeout(10_000),
-        });
-      } catch (error) {
-        this.ctx.log("warn", `通知微信服务停止失败: ${(error as Error).message}`);
+        await raceWithSignal(
+          Promise.allSettled([
+            this.stopTypingFor(null, stopController.signal, STOP_SHUTDOWN_TIMEOUT_MS).catch(() => {}),
+            this.deps.http("ilink/bot/msg/notifystop", { base_info: BASE_INFO }, {
+              timeoutMs: STOP_SHUTDOWN_TIMEOUT_MS,
+              signal: stopController.signal,
+            }).catch((error) => {
+              this.ctx.log("warn", `通知微信服务停止失败: ${(error as Error).message}`);
+            }),
+          ]),
+          stopController.signal,
+        );
+      } finally {
+        clearTimeout(stopTimer);
       }
     }
-    await this.state.flush();
+    await this.state.flush().catch((error) => {
+      this.ctx.log("warn", `刷新微信持久化状态失败: ${(error as Error).message}`);
+    });
   }
 
   /** Credential sanity probe for the settings screen. */
@@ -287,9 +362,17 @@ export class WeixinAdapter implements ChannelAdapter {
     this.onCtxAbort = null;
   }
 
-  /** Long-poll getupdates forever; transient failures back off until abort. */
+  private jitterDelay(baseMs: number): number {
+    const raw = this.deps.random ? this.deps.random() : Math.random();
+    const factor = Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : Math.random();
+    return Math.max(1, Math.floor(factor * baseMs));
+  }
+
+  /** Long-poll getupdates forever; transient failures back off with Full Jitter,
+   * while repeated non-retryable protocol rejections trip a circuit breaker. */
   private async runMonitor(signal: AbortSignal): Promise<void> {
     let failures = 0;
+    let nonRetryableFailures = 0;
     while (!signal.aborted) {
       let response: RawRecord;
       try {
@@ -300,14 +383,36 @@ export class WeixinAdapter implements ChannelAdapter {
           this.ctx.onError(new UserFacingError(error.message));
           return;
         }
+        const retryable = isRetryableProtocolError(error);
+        if (!retryable) {
+          nonRetryableFailures += 1;
+          if (nonRetryableFailures >= MONITOR_MAX_NON_RETRYABLE_FAILURES) {
+            const detail =
+              error instanceof WeixinApiError && error.providerCode
+                ? `（错误码 ${error.providerCode}）`
+                : error instanceof Error && error.message
+                  ? `（${error.message}）`
+                  : "";
+            this.ctx.onError(
+              new UserFacingError(
+                `微信消息同步连续 ${nonRetryableFailures} 次被服务端拒绝${detail}，已熔断停止轮询，请检查连接或重新扫码配对。`,
+              ),
+            );
+            return;
+          }
+        } else {
+          nonRetryableFailures = 0;
+        }
         failures += 1;
         this.ctx.onError(error instanceof Error ? error : new Error(String(error)));
-        await this.deps.sleep(START_RETRY_DELAYS_MS[Math.min(failures - 1, START_RETRY_DELAYS_MS.length - 1)], signal);
+        const baseDelay = START_RETRY_DELAYS_MS[Math.min(failures - 1, START_RETRY_DELAYS_MS.length - 1)]!;
+        await this.deps.sleep(this.jitterDelay(baseDelay), signal);
         continue;
       }
       if (signal.aborted) return;
-      if (failures > 0) {
+      if (failures > 0 || nonRetryableFailures > 0) {
         failures = 0;
+        nonRetryableFailures = 0;
         this.ctx.onReady?.();
       }
       for (const raw of orderMessages(Array.isArray(response.msgs) ? response.msgs : [])) {
@@ -368,13 +473,14 @@ export class WeixinAdapter implements ChannelAdapter {
         }
         return;
       } catch (error) {
-        if (!isRetryableProtocolError(error) || signal.aborted) {
+        if (!isRetryableProtocolError(error) || signal.aborted || attempt >= START_MAX_RETRIES) {
           const fatal = toUserFacingError(error);
           this.ctx.onError(fatal);
           throw fatal;
         }
         this.ctx.onError(error instanceof Error ? error : new Error(String(error)));
-        await this.deps.sleep(START_RETRY_DELAYS_MS[Math.min(attempt, START_RETRY_DELAYS_MS.length - 1)], signal);
+        const baseDelay = START_RETRY_DELAYS_MS[Math.min(attempt, START_RETRY_DELAYS_MS.length - 1)]!;
+        await this.deps.sleep(this.jitterDelay(baseDelay), signal);
       }
     }
   }
@@ -409,6 +515,7 @@ export class WeixinAdapter implements ChannelAdapter {
         contextToken,
         seq: message.seq,
         messageTimeMs: this.timestampOf(message, messageId, now),
+        receivedAt: now,
       }).catch((error) => this.ctx.log("warn", `保存微信会话凭据失败: ${(error as Error).message}`));
     }
     if (runId) {
@@ -510,6 +617,22 @@ export class WeixinAdapter implements ChannelAdapter {
     return { media: collected, dropped };
   }
 
+  /** Validate that the target user's context_token exists (when required) and is
+   * still within the 23.5h proactive/passive reply safety window. */
+  private assertValidContextToken(toUserId: string): string | undefined {
+    const entry = this.state.contextTokenEntry(toUserId);
+    if (!entry) {
+      if (this.deps.requireContextToken !== false) {
+        throw new WeixinApiError("window-expired", WEIXIN_WINDOW_EXPIRED_MESSAGE);
+      }
+      return undefined;
+    }
+    if (entry.receivedAt > 0 && this.state.isContextTokenExpired(toUserId, this.deps.now())) {
+      throw new WeixinApiError("window-expired", WEIXIN_WINDOW_EXPIRED_MESSAGE);
+    }
+    return entry.token;
+  }
+
   async sendText(outbound: OutboundText): Promise<SendResult> {
     const signal = this.assertReady();
     const toUserId = nonEmptyString(outbound.chatId);
@@ -524,14 +647,16 @@ export class WeixinAdapter implements ChannelAdapter {
     const text = nonEmptyString(rendered);
     if (!text && images.length === 0) return {};
     signal.throwIfAborted();
+    const contextToken = this.assertValidContextToken(toUserId);
     await this.stopTypingFor(toUserId, signal);
-    const contextToken = this.state.contextTokenFor(toUserId);
     const replyToId = nonEmptyString(outbound.replyToId ?? "");
     const runId = replyToId ? this.state.runForReply(toUserId, replyToId) : undefined;
     let firstClientId: string | undefined;
     if (text) {
       const chunks = splitChunks(text, this.capabilities.maxChunkChars);
-      for (const chunk of chunks) {
+      for (const rawChunk of chunks) {
+        const chunk = stripCodeFenceLines(rawChunk);
+        if (!nonEmptyString(chunk)) continue;
         signal.throwIfAborted();
         const clientId = `paseo-weixin-${randomUUID()}`;
         firstClientId ??= clientId;
@@ -590,12 +715,13 @@ export class WeixinAdapter implements ChannelAdapter {
           timeoutMs: DEFAULT_TIMEOUT_MS,
           signal,
         });
-        // 回发观测点：排障「重复消息/静默丢失」时以本行计数与 client_id 为准。
-        this.ctx.log("info", `sendmessage ok to=${toUserId} client=${clientId} bytes=${text.length}`);
         const rejected = rejectedProviderResponse(response);
         if (rejected) {
+          this.ctx.log("warn", `sendmessage rejected to=${toUserId} client=${clientId} ret=${rejected}`);
           throw new WeixinApiError("send-rejected", "微信服务拒绝了回复消息。", { providerCode: rejected });
         }
+        // 回发观测点：仅在微信服务端确认接收后记录，排障「重复消息/静默丢失」时以本行计数与 client_id 为准。
+        this.ctx.log("info", `sendmessage ok to=${toUserId} client=${clientId} bytes=${text.length}`);
         return;
       } catch (error) {
         const delay = TEXT_SEND_RETRY_DELAYS_MS[attempt];
@@ -613,6 +739,7 @@ export class WeixinAdapter implements ChannelAdapter {
     const toUserId = nonEmptyString(outbound.chatId);
     if (!toUserId) throw new UserFacingError("缺少发送目标（微信用户 ID）。");
     signal.throwIfAborted();
+    const contextToken = this.assertValidContextToken(toUserId);
     let bytes: Buffer;
     try {
       bytes = await readFile(outbound.path);
@@ -626,7 +753,6 @@ export class WeixinAdapter implements ChannelAdapter {
     const rawMd5 = createHash("md5").update(bytes).digest("hex");
     const ciphertextSize = aesEcbPaddedSize(bytes.byteLength);
     const fileName = sanitizeFilename(nonEmptyString(outbound.name) ?? (isImage ? "image" : "file"));
-    const contextToken = this.state.contextTokenFor(toUserId);
     await this.stopTypingFor(toUserId, signal);
     const clientId = `paseo-weixin-${randomUUID()}`;
     try {
@@ -780,7 +906,11 @@ export class WeixinAdapter implements ChannelAdapter {
   }
 
   /** Send typing status 2 (cancel). `toUserId` null cancels any active typing. */
-  private async stopTypingFor(toUserId: string | null, signal: AbortSignal): Promise<void> {
+  private async stopTypingFor(
+    toUserId: string | null,
+    signal: AbortSignal,
+    timeoutMs = 5_000,
+  ): Promise<void> {
     const target = this.typing.target;
     const ticket = this.typing.ticket;
     if (!target || !ticket || (toUserId !== null && target !== toUserId)) return;
@@ -794,7 +924,7 @@ export class WeixinAdapter implements ChannelAdapter {
         typing_ticket: ticket,
         status: 2,
         base_info: BASE_INFO,
-      }, { timeoutMs: 5_000, signal });
+      }, { timeoutMs, signal });
     } catch (error) {
       if (!signal.aborted) {
         this.ctx.log("warn", `取消微信输入状态失败: ${(error as Error).message}`);

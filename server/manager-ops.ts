@@ -10,11 +10,13 @@ import { resolveBotConfig } from "../shared/config.ts";
 import { UserFacingError } from "../shared/errors.ts";
 import type { OutboundCard } from "../shared/model.ts";
 import { botTemplateSchema, type ConfigSnapshotStore, exportBotTemplate, type SnapshotSummary } from "./config-snapshots.ts";
+import type { AlertEmitInput } from "./alerts.ts";
 import { redactOutboundText } from "./dlp.ts";
 import type { HealthMonitor, HealthSnapshot } from "./health-monitor.ts";
 import { clearMemoryCaches } from "./memory.ts";
 import { fetchPaseoOverview, runPaseoPluginControl } from "./paseo-admin.ts";
 import type { Registry } from "./registry.ts";
+import { TARGET_CHAT_LABEL } from "./routing.ts";
 import type { RuntimeDb } from "./runtime-db.ts";
 import type { Scheduler } from "./scheduler.ts";
 import type { NormalizedAlertEvent, UpsertWebhookInput, WebhookManager } from "./webhooks.ts";
@@ -51,6 +53,7 @@ export interface ManagerOpsDeps {
       title: string;
       background?: boolean;
       persistConversation?: boolean;
+      extraLabels?: Record<string, string>;
     },
   ) => Promise<string>;
   deliverOutboundText: (
@@ -58,7 +61,16 @@ export interface ManagerOpsDeps {
     explicitChatId: string | null,
     rawText: string,
     card?: OutboundCard,
-  ) => Promise<{ delivered: boolean; chatId: string | null; messageId?: string }>;
+    options?: { source?: "webhook"; sourceId?: string; sourceName?: string; dedupeKey?: string },
+  ) => Promise<{
+    delivered: boolean;
+    queued?: boolean;
+    chatId: string | null;
+    messageId?: string;
+    uncertain?: boolean;
+    error?: string;
+  }>;
+  emitAlert?: (input: AlertEmitInput) => Promise<void>;
   emitChange: (reason: string, connectionId?: string | null) => void;
 }
 
@@ -115,33 +127,117 @@ export class ManagerOpsService {
       return { ok: false, summary: "目标机器人未启用或不存在" };
     }
     const startedAt = Date.now();
+    const botCfg = resolveBotConfig(bot.bot);
+    const safeTitle = (await redactOutboundText(event.title, botCfg.dlp)).text;
     this.deps.runtimeDb.record({
       botId: bot.id,
       kind: "webhook",
       title: `收到告警 Webhook：${entry.name}`,
-      summary: event.title,
+      summary: safeTitle,
       status: "info",
     });
 
-    const botCfg = resolveBotConfig(bot.bot);
     const rawReply = await this.deps.runBotPrompt(bot, {
       prompt: event.prompt,
       conversationKey: `webhook:${entry.id}:${event.fingerprint}`,
-      title: `告警排查 · ${event.title.slice(0, 40)}`,
+      title: `告警排查 · ${safeTitle.slice(0, 40)}`,
       background: true,
       persistConversation: false,
+      ...(entry.chatId?.trim() ? { extraLabels: { [TARGET_CHAT_LABEL]: entry.chatId.trim() } } : {}),
     });
     const safeReply = (await redactOutboundText(rawReply, botCfg.dlp)).text;
-    await this.deps.deliverOutboundText(bot, entry.chatId, rawReply, {
-      kind: event.severity === "critical" ? "error" : event.severity === "resolved" ? "notice" : "alert",
-      title: `🚨 ${event.title}`,
-      fields: [
-        { label: "告警源", value: `${entry.name} (${entry.source})` },
-        { label: "等级", value: event.severity },
-        { label: "耗时", value: `${Math.max(1, Math.round((Date.now() - startedAt) / 1000))}s` },
-      ],
-      footer: "事件驱动 Webhook 自动排查（已过 DLP 脱敏）",
-    });
+    const rawFields = [
+      { label: "告警源", value: `${entry.name} (${entry.source})` },
+      { label: "等级", value: event.severity },
+      { label: "耗时", value: `${Math.max(1, Math.round((Date.now() - startedAt) / 1000))}s` },
+    ];
+    const safeFields = await Promise.all(
+      rawFields.map(async (f) => ({
+        label: (await redactOutboundText(f.label, botCfg.dlp)).text,
+        value: (await redactOutboundText(f.value, botCfg.dlp)).text,
+      })),
+    );
+
+    let delivery: {
+      delivered: boolean;
+      queued?: boolean;
+      chatId: string | null;
+      messageId?: string;
+      uncertain?: boolean;
+      error?: string;
+    };
+    try {
+      delivery = await this.deps.deliverOutboundText(
+        bot,
+        entry.chatId,
+        safeReply,
+        {
+          kind: event.severity === "critical" ? "error" : event.severity === "resolved" ? "notice" : "alert",
+          title: `🚨 ${safeTitle}`,
+          fields: safeFields,
+          footer: "事件驱动 Webhook 自动排查（已过 DLP 脱敏）",
+        },
+        {
+          source: "webhook",
+          sourceId: entry.id,
+          sourceName: entry.name,
+          dedupeKey: `webhook:${entry.id}:${event.fingerprint}:${startedAt}`,
+        },
+      );
+    } catch (error) {
+      delivery = {
+        delivered: false,
+        chatId: entry.chatId,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+
+    if (delivery.queued) {
+      const queuedNote = delivery.error?.trim() || "已入出站队列等待通道恢复或退避重试";
+      this.deps.runtimeDb.record({
+        botId: bot.id,
+        kind: "webhook",
+        title: `告警自动排查已入队：${entry.name}`,
+        summary: `${queuedNote} · ${safeTitle}`.slice(0, 400),
+        status: "info",
+        durationMs: Date.now() - startedAt,
+      });
+      this.deps.emitChange("webhook_ran", bot.id);
+      return { ok: true, summary: `${queuedNote} · ${safeReply.slice(0, 160)}` };
+    }
+
+    if (!delivery.delivered || delivery.uncertain) {
+      const errorSummary =
+        delivery.error?.trim() ||
+        (delivery.uncertain ? "Webhook 投递超时，送达结果不确定" : "Webhook 投递未送达");
+      this.deps.runtimeDb.record({
+        botId: bot.id,
+        kind: "webhook",
+        title: `告警自动排查投递失败：${entry.name}`,
+        summary: `${errorSummary} · ${safeTitle}`.slice(0, 400),
+        status: "error",
+        durationMs: Date.now() - startedAt,
+      });
+      // Outbox already emits unified auto-resolvable alerts (`outbox_dlq:` / `outbox_uncertain:`) whenever a record entered outbox.
+      // Only emit a standalone alert when delivery failed before reaching outbox (e.g. missing target chatId).
+      if (!delivery.chatId) {
+        await this.deps.emitAlert?.({
+          dedupeKey: `webhook_missing_target:${bot.id}:${entry.id}`,
+          severity: "critical",
+          category: "webhook_delivery_failed",
+          title: `Webhook 未配置有效投递目标：${entry.name}`,
+          detail: errorSummary,
+          playbookHint: "请为该 Webhook 配置有效的目标群聊或私聊 ID，避免排查结果丢失。",
+          sourceBotId: bot.id,
+          sourceBotName: bot.name,
+          sourceChatId: entry.chatId ?? null,
+          contentPreview: safeReply.slice(0, 180),
+        }).catch(() => {});
+      }
+      this.deps.emitChange("webhook_ran", bot.id);
+      return { ok: false, summary: errorSummary };
+    }
+
     this.deps.runtimeDb.record({
       botId: bot.id,
       kind: "webhook",

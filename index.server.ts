@@ -74,10 +74,37 @@ export default function contribute(server: PluginServerContext) {
     return state.status === "ready" ? state.values : imSettings.schema.parse({});
   });
 
-  const withHost = <I, O>(fn: (input: I) => O) => (input: I, ctx?: { paseo?: unknown }) => {
+  if (typeof server.notifications?.send === "function") {
+    manager.setHostNotifier(async ({ title, body, key }) => {
+      await server.notifications.send({ title, body, key });
+    });
+  }
+
+  const withHost = <I, O>(fn: (input: I) => O | Promise<O>) => async (input: I, ctx?: { paseo?: unknown }) => {
     manager.provideHostApi(ctx?.paseo as never);
+    await manager.readyPromise;
     return fn(input);
   };
+
+  const notifyFatalProcessError = (kind: "unhandledRejection" | "uncaughtException", err: unknown): void => {
+    const detail = err instanceof Error ? err.stack || err.message : String(err);
+    console.error(`[paseo-bot ${kind}] ${detail}`);
+    if (typeof server.notifications?.send === "function") {
+      const shortBody = (err instanceof Error ? err.message : String(err)).slice(0, 300);
+      void server.notifications
+        .send({
+          title: `🚨 paseo-bot 进程异常 (${kind})`,
+          body: shortBody,
+          key: `paseo-bot:process:${kind}`,
+        })
+        .catch(() => {});
+    }
+  };
+  const onUncaughtExceptionMonitor = (err: Error): void => {
+    notifyFatalProcessError("uncaughtException", err);
+  };
+  // Use uncaughtExceptionMonitor (never unhandledRejection) so Node/host exit & rejection semantics are NEVER altered while still logging & notifying.
+  process.on("uncaughtExceptionMonitor", onUncaughtExceptionMonitor);
 
   // Core bot / channel lifecycle RPCs
   server.handle(listRpc, withHost(() => manager.list()));
@@ -178,6 +205,7 @@ export default function contribute(server: PluginServerContext) {
   // Inject native Paseo agent tools (memory / scheduler / A2A) into every Bot Space session.
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }, ctx) => {
     manager.provideHostApi(ctx?.paseo as never);
+    await manager.readyPromise;
     if (request.purpose !== "interactive") return;
     const injected = manager.buildToolsForSessionOpen(request);
     if (!injected?.length) return;
@@ -204,6 +232,7 @@ export default function contribute(server: PluginServerContext) {
 
   manager.start();
   return () => {
+    process.off("uncaughtExceptionMonitor", onUncaughtExceptionMonitor);
     removeOpenHook();
     removePermissionBeforeHook();
     removePermissionHook();

@@ -3,9 +3,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { CONSOLE_APP_JS } from "../server/console-assets.ts";
 import { BotConsoleServer } from "../server/console-server.ts";
 import { HealthMonitor } from "../server/health-monitor.ts";
 import { Manager } from "../server/manager.ts";
+import type { AlertIncidentView, OutboundQueueItemView } from "../shared/contracts.ts";
+import { imSettings } from "../shared/settings.ts";
 
 test("BotConsoleServer：全量 REST API 兼容、SSE 实时事件、静态兜底页与插件内自愈重启守护", async () => {
   const fakeHome = await mkdtemp(join(tmpdir(), "paseo-bot-console-test-"));
@@ -345,6 +348,385 @@ test("BotConsoleServer：全量 REST API 兼容、SSE 实时事件、静态兜�
     } finally {
       await consoleServer.stop();
       await manager.stop();
+    }
+  } finally {
+    if (prevHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevHome;
+    if (prevEnabled === undefined) delete process.env.PASEO_BOT_CONSOLE_ENABLED;
+    else process.env.PASEO_BOT_CONSOLE_ENABLED = prevEnabled;
+    await rm(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("BotConsoleServer：真实 daemonConnected、Outbox 死信与告警 API、活跃 SSE 极速关停与前端归一化", async () => {
+  const fakeHome = await mkdtemp(join(tmpdir(), "paseo-bot-console-ops-test-"));
+  const prevHome = process.env.PASEO_HOME;
+  const prevEnabled = process.env.PASEO_BOT_CONSOLE_ENABLED;
+  process.env.PASEO_HOME = fakeHome;
+  process.env.PASEO_BOT_CONSOLE_ENABLED = "true";
+
+  try {
+    // 1. shared/settings.ts 新增主人告警与免打扰设置向后兼容
+    const defaults = imSettings.schema.parse({});
+    assert.equal(defaults.ownerAlertBotId, "");
+    assert.equal(defaults.ownerAlertChatId, "");
+    assert.equal(defaults.alertQuietHoursEnabled, false);
+    assert.equal(defaults.alertQuietHoursStart, "23:00");
+    assert.equal(defaults.alertQuietHoursEnd, "08:00");
+    assert.equal(imSettings.schema.safeParse({ alertQuietHoursStart: "9:00" }).success, false);
+    assert.equal(
+      imSettings.schema.safeParse({
+        ownerAlertBotId: "bot-demo-owner",
+        ownerAlertChatId: "user:demo_owner",
+        alertQuietHoursEnabled: true,
+        alertQuietHoursStart: "22:30",
+        alertQuietHoursEnd: "07:30",
+      }).success,
+      true,
+    );
+
+    // 2. 前端 JS 语法合法 + normalizeConversationChatId 正确归一化各渠道（修复飞书话题尾缀 Bug）
+    assert.doesNotThrow(() => new Function(CONSOLE_APP_JS), "CONSOLE_APP_JS 应保持合法 JS 语法");
+    const normStart = CONSOLE_APP_JS.indexOf("function normalizeConversationChatId(");
+    const normEnd = CONSOLE_APP_JS.indexOf("function refreshScheduleChatPicker()");
+    assert.ok(normStart >= 0 && normEnd > normStart, "CONSOLE_APP_JS 应包含 normalizeConversationChatId");
+    const extractNormalizer = new Function(
+      `${CONSOLE_APP_JS.slice(normStart, normEnd)}\nreturn normalizeConversationChatId;`,
+    ) as () => (channel: string, rawKey: string) => string;
+    const normalizeConversationChatId = extractNormalizer();
+    assert.equal(normalizeConversationChatId("feishu", "group:oc_demo_chat:omt_demo_thread"), "oc_demo_chat");
+    assert.equal(normalizeConversationChatId("feishu", "dm:oc_demo_dm"), "oc_demo_dm");
+    assert.equal(normalizeConversationChatId("feishu", "oc_demo_chat:omt_demo_thread"), "oc_demo_chat");
+    assert.equal(normalizeConversationChatId("yach", "group:group:demo_group_1"), "group:demo_group_1");
+    assert.equal(normalizeConversationChatId("yach", "dm:user:demo_user_1"), "user:demo_user_1");
+    assert.equal(normalizeConversationChatId("qq", "group:group:demo_qq_grp"), "group:demo_qq_grp");
+    assert.equal(normalizeConversationChatId("qq", "dm:c2c:demo_qq_u1"), "c2c:demo_qq_u1");
+    assert.equal(normalizeConversationChatId("weixin", "dm:wx_demo@im.wechat"), "wx_demo@im.wechat");
+    assert.equal(normalizeConversationChatId("feishu", "playground:internal"), "");
+
+    // 3. 构造带 Outbox / Alerts / isDaemonHealthy 桩的 BotConsoleServer
+    let daemonHealthy = false;
+    const now = Date.now();
+    const outboxRecords = new Map<string, OutboundQueueItemView>([
+      [
+        "ob-dead-1",
+        {
+          id: "ob-dead-1",
+          dedupeKey: "sched:demo:1",
+          source: "schedule",
+          sourceId: "sched-1",
+          sourceName: "每日巡检播报",
+          botId: "bot-demo-1",
+          channel: "feishu",
+          chatId: "oc_demo_chat",
+          status: "dead_letter",
+          errorClass: "PERMANENT",
+          errorCode: "230002",
+          lastError: "机器人不在该群聊中",
+          attempts: 1,
+          maxAttempts: 5,
+          nextAttemptAt: now,
+          expiresAt: now + 3_600_000,
+          providerMsgId: null,
+          createdAt: now - 60_000,
+          updatedAt: now - 10_000,
+          payload: { text: "今日服务巡检汇总：核心接口可用率 99.98%" },
+        },
+      ],
+      [
+        "ob-unc-1",
+        {
+          id: "ob-unc-1",
+          dedupeKey: "sched:demo:2",
+          source: "schedule",
+          sourceId: "sched-2",
+          sourceName: "晚间提醒",
+          botId: "bot-demo-1",
+          channel: "yach",
+          chatId: "group:demo_grp",
+          status: "uncertain",
+          errorClass: "AMBIGUOUS",
+          errorCode: "TIMEOUT",
+          lastError: "上游超时，结果不确定",
+          attempts: 1,
+          maxAttempts: 5,
+          nextAttemptAt: now,
+          expiresAt: now + 3_600_000,
+          providerMsgId: null,
+          createdAt: now - 30_000,
+          updatedAt: now - 5_000,
+          payload: { text: "请查收今日任务进展" },
+        },
+      ],
+    ]);
+
+    const alertRecords = new Map<string, AlertIncidentView>([
+      [
+        "al-open-1",
+        {
+          id: "al-open-1",
+          dedupeKey: "outbox:dead_letter:ob-dead-1",
+          severity: "critical",
+          category: "delivery_dead_letter",
+          botId: "bot-demo-1",
+          chatId: "oc_demo_chat",
+          title: "定时任务投递进入死信",
+          detail: "机器人不在目标群聊中",
+          playbookHint: "请将机器人拉回群聊或在控制台转发给主人",
+          deadLetterId: "ob-dead-1",
+          state: "open",
+          occurrences: 2,
+          lastNotifiedAt: now - 5_000,
+          pendingNotify: false,
+          notifiedVia: "yach:bot-owner:user:demo_owner",
+          createdAt: now - 120_000,
+          updatedAt: now - 5_000,
+          resolvedAt: null,
+        },
+      ],
+    ]);
+
+    const recordedCalls: {
+      listOutbox?: unknown;
+      replay?: { id: string; targetChatId?: string };
+      forward?: string;
+      discard?: string;
+      listAlerts?: unknown;
+      ack?: string;
+    } = {};
+
+    const consoleServer = new BotConsoleServer({
+      home: fakeHome,
+      config: { enabled: true, host: "127.0.0.1", port: 0 },
+      handlers: {
+        isDaemonHealthy: () => daemonHealthy,
+        list: async () => ({ channels: [], internalBots: [] }),
+        saveEnabled: async () => {
+          throw new Error("unused");
+        },
+        listSchedules: () => ({ schedules: [] }),
+        listScheduleRuns: () => ({ runs: [] }),
+        upsertSchedule: async () => {
+          throw new Error("unused");
+        },
+        deleteSchedule: async () => ({ removed: false }),
+        runScheduleNow: async () => ({ ok: true, status: "ok", delivered: true, detail: null }),
+        getSpaceFiles: async () => {
+          throw new Error("unused");
+        },
+        saveSpaceMarkdown: async () => ({ ok: true, spacePath: "" }),
+        getSpaceCapabilities: async () => {
+          throw new Error("unused");
+        },
+        saveSpaceCapabilities: async () => {
+          throw new Error("unused");
+        },
+        getMemoryOverview: async () => {
+          throw new Error("unused");
+        },
+        searchMemory: async () => ({ hits: [] }),
+        saveMemory: async () => {
+          throw new Error("unused");
+        },
+        forgetMemory: async () => ({ removed: false }),
+        consolidateMemory: async () => ({ ok: true, summary: "" }),
+        readMemoryDocument: async () => {
+          throw new Error("unused");
+        },
+        listRecentActivity: () => ({ events: [] }),
+        listBotActivity: () => ({ events: [] }),
+        getHealthStatus: async () => ({ overall: "healthy", checkedAt: new Date(now).toISOString(), components: [] }),
+        listWebhooks: () => ({ publicBaseUrl: null, webhooks: [] }),
+        upsertWebhook: async () => ({}),
+        deleteWebhook: async () => ({ deleted: false }),
+        testWebhook: async () => ({}),
+        listOutbox: (opts) => {
+          recordedCalls.listOutbox = opts;
+          let items = [...outboxRecords.values()];
+          if (opts?.botId) items = items.filter((i) => i.botId === opts.botId);
+          if (opts?.status) items = items.filter((i) => i.status === opts.status);
+          return { items: items.slice(0, opts?.limit ?? 30) };
+        },
+        replayOutbox: async (id, opts) => {
+          recordedCalls.replay = { id, targetChatId: opts?.targetChatId };
+          const rec = outboxRecords.get(id);
+          if (!rec) return { ok: false, record: null, detail: "记录不存在" };
+          const updated: OutboundQueueItemView = {
+            ...rec,
+            status: "replayed",
+            chatId: opts?.targetChatId ?? rec.chatId,
+          };
+          outboxRecords.set(id, updated);
+          return { ok: true, record: updated, detail: "重发成功" };
+        },
+        forwardOutboxToOwner: async (id) => {
+          recordedCalls.forward = id;
+          const rec = outboxRecords.get(id);
+          if (!rec) return { ok: false, detail: "记录不存在" };
+          outboxRecords.set(id, { ...rec, status: "forwarded" });
+          return { ok: true, detail: "已转发至主人私聊" };
+        },
+        discardOutbox: (id) => {
+          recordedCalls.discard = id;
+          const rec = outboxRecords.get(id);
+          if (!rec) return { ok: false, record: null };
+          const updated: OutboundQueueItemView = { ...rec, status: "discarded" };
+          outboxRecords.set(id, updated);
+          return { ok: true, record: updated };
+        },
+        listAlerts: (opts) => {
+          recordedCalls.listAlerts = opts;
+          let alerts = [...alertRecords.values()];
+          if (opts?.state) alerts = alerts.filter((a) => a.state === opts.state);
+          if (opts?.botId) alerts = alerts.filter((a) => a.botId === opts.botId);
+          return { alerts: alerts.slice(0, opts?.limit ?? 30) };
+        },
+        ackAlert: (id) => {
+          recordedCalls.ack = id;
+          const al = alertRecords.get(id);
+          if (!al) return { ok: false, alert: null };
+          const updated: AlertIncidentView = { ...al, state: "acked" };
+          alertRecords.set(id, updated);
+          return { ok: true, alert: updated };
+        },
+        subscribeEvents: () => () => {},
+        eventSnapshot: (reason = "snapshot", connectionId = null) => ({
+          version: 1,
+          reason,
+          connectionId,
+          at: new Date().toISOString(),
+        }),
+      },
+    });
+
+    try {
+      const started = await consoleServer.start();
+      assert.equal(started, true);
+      const base = `http://127.0.0.1:${consoleServer.boundPort!}`;
+
+      // A. /healthz 真实反映 isDaemonHealthy() === false / true
+      const hFalse = (await (await fetch(`${base}/healthz`)).json()) as { ok: boolean; daemonConnected: boolean };
+      assert.equal(hFalse.ok, true);
+      assert.equal(hFalse.daemonConnected, false);
+
+      daemonHealthy = true;
+      const hTrue = (await (await fetch(`${base}/healthz`)).json()) as { ok: boolean; daemonConnected: boolean };
+      assert.equal(hTrue.daemonConnected, true);
+
+      // B. /api/bootstrap 返回 alerts (open) 与 deadLetters (dead_letter)
+      const boot = (await (await fetch(`${base}/api/bootstrap`)).json()) as {
+        ok: boolean;
+        alerts: AlertIncidentView[];
+        deadLetters: OutboundQueueItemView[];
+      };
+      assert.equal(boot.ok, true);
+      assert.equal(boot.alerts.length, 1);
+      assert.equal(boot.alerts[0]!.id, "al-open-1");
+      assert.equal(boot.deadLetters.length, 1);
+      assert.equal(boot.deadLetters[0]!.id, "ob-dead-1");
+
+      // C. HTML 运维页包含告警/死信卡片与顶栏红点角标
+      const html = await (await fetch(`${base}/`)).text();
+      assert.ok(html.includes('id="alert-list"'));
+      assert.ok(html.includes('id="dead-letter-list"'));
+      assert.ok(html.includes('id="btn-ops-alert-badge"'));
+
+      // D. GET /api/outbox 与状态/机器人筛选
+      const obList = (await (
+        await fetch(`${base}/api/outbox?botId=bot-demo-1&status=uncertain&limit=10`)
+      ).json()) as { ok: boolean; items: OutboundQueueItemView[] };
+      assert.equal(obList.ok, true);
+      assert.equal(obList.items.length, 1);
+      assert.equal(obList.items[0]!.id, "ob-unc-1");
+      assert.deepEqual(recordedCalls.listOutbox, { botId: "bot-demo-1", status: "uncertain", limit: 10 });
+
+      // E. POST /api/outbox/:id/replay（支持可选 targetChatId）
+      const replayRes = (await (
+        await fetch(`${base}/api/outbox/ob-dead-1/replay`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ targetChatId: "oc_demo_alt" }),
+        })
+      ).json()) as { ok: boolean; record: OutboundQueueItemView; detail: string };
+      assert.equal(replayRes.ok, true);
+      assert.equal(replayRes.record.status, "replayed");
+      assert.equal(replayRes.record.chatId, "oc_demo_alt");
+      assert.deepEqual(recordedCalls.replay, { id: "ob-dead-1", targetChatId: "oc_demo_alt" });
+
+      // F. POST /api/outbox/:id/forward
+      const fwdRes = (await (
+        await fetch(`${base}/api/outbox/ob-unc-1/forward`, { method: "POST" })
+      ).json()) as { ok: boolean; detail: string };
+      assert.equal(fwdRes.ok, true);
+      assert.equal(recordedCalls.forward, "ob-unc-1");
+
+      // G. POST /api/outbox/:id/discard
+      const discRes = (await (
+        await fetch(`${base}/api/outbox/ob-unc-1/discard`, { method: "POST" })
+      ).json()) as { ok: boolean; record: OutboundQueueItemView };
+      assert.equal(discRes.ok, true);
+      assert.equal(discRes.record.status, "discarded");
+      assert.equal(recordedCalls.discard, "ob-unc-1");
+
+      // H. GET /api/alerts & POST /api/alerts/:id/ack
+      const alertsList = (await (
+        await fetch(`${base}/api/alerts?state=open&botId=bot-demo-1&limit=15`)
+      ).json()) as { ok: boolean; alerts: AlertIncidentView[] };
+      assert.equal(alertsList.ok, true);
+      assert.equal(alertsList.alerts.length, 1);
+      assert.deepEqual(recordedCalls.listAlerts, { state: "open", botId: "bot-demo-1", limit: 15 });
+
+      const ackRes = (await (
+        await fetch(`${base}/api/alerts/al-open-1/ack`, { method: "POST" })
+      ).json()) as { ok: boolean; alert: AlertIncidentView };
+      assert.equal(ackRes.ok, true);
+      assert.equal(ackRes.alert.state, "acked");
+      assert.equal(recordedCalls.ack, "al-open-1");
+
+      // I. 新增路由受 CSRF 防护保护（含 cross-site / same-site 跨端口 / 异源 Origin / 非 JSON Body）
+      const csrfBlocked = await fetch(`${base}/api/alerts/al-open-1/ack`, {
+        method: "POST",
+        headers: { "Sec-Fetch-Site": "cross-site" },
+      });
+      assert.equal(csrfBlocked.status, 403);
+
+      const csrfSameSiteCrossPort = await fetch(`${base}/api/alerts/al-open-1/ack`, {
+        method: "POST",
+        headers: { "Sec-Fetch-Site": "same-site" },
+      });
+      assert.equal(csrfSameSiteCrossPort.status, 403);
+
+      const csrfOriginMismatch = await fetch(`${base}/api/outbox/ob-unc-1/discard`, {
+        method: "POST",
+        headers: { Origin: "http://127.0.0.1:3000" },
+      });
+      assert.equal(csrfOriginMismatch.status, 403);
+
+      const csrfMissingContentType = await fetch(`${base}/api/outbox/ob-dead-1/replay`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: "targetChatId=evil",
+      });
+      assert.equal(csrfMissingContentType.status, 415);
+
+      // J. 活跃 SSE 连接下 stop() 应在 500ms 内迅速完成（避免阻塞宿主 2s 强杀）
+      const sseController = new AbortController();
+      const sseRes = await fetch(`${base}/api/events`, { signal: sseController.signal });
+      assert.equal(sseRes.status, 200);
+      const sseReader = sseRes.body!.getReader();
+      const first = await sseReader.read();
+      assert.ok(new TextDecoder().decode(first.value).includes('"reason":"connected"'));
+
+      // 保持 SSE 连接活跃不主动 abort，直接调用 stop() 验证极速关停
+      const stopStart = Date.now();
+      await consoleServer.stop();
+      const stopElapsed = Date.now() - stopStart;
+      assert.ok(stopElapsed < 500, `存在活跃 SSE 连接时 stop() 应 < 500ms，实际耗时 ${stopElapsed}ms`);
+
+      sseController.abort();
+      await sseReader.cancel().catch(() => {});
+    } finally {
+      await consoleServer.stop();
     }
   } finally {
     if (prevHome === undefined) delete process.env.PASEO_HOME;

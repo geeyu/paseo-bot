@@ -43,7 +43,7 @@ export const CHANNEL_SPECS: Record<ChannelId, ChannelSpec> = {
     "feishu",
     "飞书",
     "Bird",
-    "填写飞书开放平台应用的 App ID 与 App Secret，需要 im:message 读取与 im:resource 上传权限。",
+    "填写飞书开放平台应用的 App ID 与 App Secret，需要 im:message、im:message:send_as_bot、im:resource、cardkit:card:write、im:message.reactions:write_only 与 im:chat:readonly 权限。",
     [
       { key: "appId", label: "App ID", required: true },
       {

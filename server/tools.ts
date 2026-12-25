@@ -28,7 +28,7 @@ import { buildReportPublishTool } from "./narrow-tools.ts";
 import { buildPaseoAdminTools } from "./paseo-admin.ts";
 import { parseNaturalTrigger, type Scheduler } from "./scheduler.ts";
 import { readSpaceCapabilitiesSync } from "./space-config.ts";
-import { filterToolsByPolicy, resolveEffectiveToolPolicy } from "./tool-policy.ts";
+import { filterToolsByPolicy, resolveEffectiveToolCatalog } from "./tool-policy.ts";
 
 export interface SendCardToolInput {
   chatId: string | null;
@@ -46,6 +46,7 @@ export interface SendCardToolInput {
 
 export interface SendCardToolResult {
   delivered: boolean;
+  queued?: boolean;
   chatId: string | null;
   messageId: string | null;
   coverImageUrl: string | null;
@@ -77,37 +78,28 @@ export interface BotToolDeps {
   openImageStudio?: (input: OpenImageStudioToolInput) => Promise<OpenImageStudioToolResult>;
   openVikingApiKey?: string;
   onMemoryChanged: (botId: string) => void;
+  onCardSent?: (res: SendCardToolResult) => void;
   onSecurityAudit?: (title: string, summary: string, status?: "ok" | "error" | "info") => void;
 }
 
+export type BotAgentToolDeps = BotToolDeps;
+
 export function buildBotAgentTools(deps: BotToolDeps): AgentToolDefinition[] {
   const botConfig = resolveBotConfig(deps.bot.bot);
-  const basePolicy = resolveEffectiveToolPolicy(botConfig);
-  // Intersect Space-level capabilities.json with the bot's security profile so Space files can only narrow, never escalate privileges.
   const spaceCaps = readSpaceCapabilitiesSync(deps.spacePath);
-  const policy = spaceCaps
-    ? {
-        ...basePolicy,
-        allowMemory: basePolicy.allowMemory && botConfig.memory.enabled && spaceCaps.builtin.memory,
-        allowScheduler: basePolicy.allowScheduler && spaceCaps.builtin.scheduler,
-        allowA2a: basePolicy.allowA2a && spaceCaps.builtin.a2a,
-        allowKnowledge: basePolicy.allowKnowledge && spaceCaps.builtin.knowledge,
-      }
-    : basePolicy;
-  const allowedBaseNamespaces = botConfig.knowledge.enabled ? botConfig.knowledge.namespaces : [];
-  const effectiveKnowledgeNamespaces = policy.allowKnowledge
-    ? spaceCaps
-      ? allowedBaseNamespaces.length > 0
-        ? spaceCaps.knowledgeNamespaces.filter((ns) =>
-            allowedBaseNamespaces.some((base) => {
-              const b = base.replace(/\/+$/, "");
-              const n = ns.replace(/\/+$/, "");
-              return n === b || n.startsWith(`${b}/`);
-            }),
-          )
-        : spaceCaps.knowledgeNamespaces
-      : allowedBaseNamespaces
-    : [];
+  // Single source of truth for effective capabilities: bot.toolPolicy ∩ spaceCaps ∩ runtime deps ∩ allow/deny lists.
+  const catalog = resolveEffectiveToolCatalog({
+    bot: botConfig,
+    spaceCaps,
+    hasSpacePath: Boolean(deps.spacePath),
+    hasMediaPublisher: Boolean(deps.mediaPublisher?.active),
+    hasSendCard: Boolean(deps.sendCard),
+    hasGenerateImages: Boolean(deps.generateImages),
+    hasOpenImageStudio: Boolean(deps.openImageStudio),
+    hasPaseoAdmin: true,
+    hasKnowledgeDeps: true,
+  });
+  const { policy, knowledgeNamespaces: effectiveKnowledgeNamespaces, tools: activeToolNames } = catalog;
   const ovOpts =
     botConfig.memory.backend === "openviking"
       ? { botId: deps.bot.id, memory: botConfig.memory, apiKey: deps.openVikingApiKey }
@@ -738,65 +730,65 @@ export function buildBotAgentTools(deps: BotToolDeps): AgentToolDefinition[] {
         },
       }),
     );
+  }
 
-    if (deps.openImageStudio) {
-      const openImageStudio = deps.openImageStudio;
-      const scopedStudioChatOnly = policy.profile === "ops_triage_readonly";
-      tools.push(
-        defineAgentTool({
-          name: "im_image_studio_open",
-          title: "发送交互式生图工作台卡片（支持侧边栏粘贴/上传参考图）",
-          description:
-            "向当前群聊/私聊发送一张「🎨 生图工作台」原生卡片，用户点击后可在知音楼右侧边栏直接 Ctrl+V 粘贴或拖拽上传 1–4 张参考图、选择画幅/张数并一键触发 Gemini 子 Agent 生图与自动回发。当用户提到「参考这张图 / 参考这个风格」但当前消息里没有收到图片附件时，优先调用本工具收集参考图，切勿凭空猜测参考图！",
-          input: z.object({
-            initialPrompt: z
-              .string()
-              .trim()
-              .max(2_000)
-              .optional()
-              .describe("预填到工作台输入框里的画面描述（可带入用户刚才的诉求）"),
-            title: z.string().trim().max(100).optional().describe("可选卡片标题"),
-            chatId: z.string().trim().max(256).optional().describe("目标会话 ID，缺省自动投递到当前群聊/私聊"),
-          }),
-          async execute(input) {
-            const requestedChat = input.chatId?.trim();
-            if (scopedStudioChatOnly && !deps.defaultChatId) {
-              return { isError: true, text: "群聊只读模式下缺少当前会话上下文，禁止发送生图工作台卡片。" };
-            }
-            if (scopedStudioChatOnly && requestedChat && requestedChat !== deps.defaultChatId) {
-              deps.onSecurityAudit?.(
-                "拦截跨会话生图工作台推送",
-                `ops_triage_readonly 尝试向非当前会话 ${requestedChat} 发送生图工作台（允许会话：${deps.defaultChatId}）`,
-                "error",
-              );
-              return {
-                isError: true,
-                text: `群聊只读模式下，生图工作台卡片仅允许发送到当前会话（${deps.defaultChatId}）。`,
-              };
-            }
-            const targetChatId = scopedStudioChatOnly
-              ? deps.defaultChatId
-              : (requestedChat || deps.defaultChatId);
-            const res = await openImageStudio({
-              chatId: targetChatId,
-              ...(input.initialPrompt ? { initialPrompt: input.initialPrompt } : {}),
-              ...(input.title ? { title: input.title } : {}),
-            });
-            if (!res.delivered) {
-              return {
-                isError: true,
-                text: "生图工作台卡片发送失败：请确认插件内置回调网关（callback.json）与当前 IM 通道均已就绪。",
-                structuredContent: res,
-              };
-            }
+  if (policy.allowImageGen && deps.openImageStudio) {
+    const openImageStudio = deps.openImageStudio;
+    const scopedStudioChatOnly = policy.profile === "ops_triage_readonly";
+    tools.push(
+      defineAgentTool({
+        name: "im_image_studio_open",
+        title: "发送交互式生图工作台卡片（支持侧边栏粘贴/上传参考图）",
+        description:
+          "向当前群聊/私聊发送一张「🎨 生图工作台」原生卡片，用户点击后可在知音楼右侧边栏直接 Ctrl+V 粘贴或拖拽上传 1–4 张参考图、选择画幅/张数并一键触发 Gemini 子 Agent 生图与自动回发。当用户提到「参考这张图 / 参考这个风格」但当前消息里没有收到图片附件时，优先调用本工具收集参考图，切勿凭空猜测参考图！",
+        input: z.object({
+          initialPrompt: z
+            .string()
+            .trim()
+            .max(2_000)
+            .optional()
+            .describe("预填到工作台输入框里的画面描述（可带入用户刚才的诉求）"),
+          title: z.string().trim().max(100).optional().describe("可选卡片标题"),
+          chatId: z.string().trim().max(256).optional().describe("目标会话 ID，缺省自动投递到当前群聊/私聊"),
+        }),
+        async execute(input) {
+          const requestedChat = input.chatId?.trim();
+          if (scopedStudioChatOnly && !deps.defaultChatId) {
+            return { isError: true, text: "群聊只读模式下缺少当前会话上下文，禁止发送生图工作台卡片。" };
+          }
+          if (scopedStudioChatOnly && requestedChat && requestedChat !== deps.defaultChatId) {
+            deps.onSecurityAudit?.(
+              "拦截跨会话生图工作台推送",
+              `ops_triage_readonly 尝试向非当前会话 ${requestedChat} 发送生图工作台（允许会话：${deps.defaultChatId}）`,
+              "error",
+            );
             return {
-              text: `已发送交互式「生图工作台」卡片到 ${res.chatId ?? "当前会话"}（工作台链接：${res.studioUrl ?? "已内嵌"}）。请告知用户点击卡片打开右侧边栏粘贴/上传参考图并一键生成，或者在群里右键「引用图片 + @我」直接带入参考图。`,
+              isError: true,
+              text: `群聊只读模式下，生图工作台卡片仅允许发送到当前会话（${deps.defaultChatId}）。`,
+            };
+          }
+          const targetChatId = scopedStudioChatOnly
+            ? deps.defaultChatId
+            : (requestedChat || deps.defaultChatId);
+          const res = await openImageStudio({
+            chatId: targetChatId,
+            ...(input.initialPrompt ? { initialPrompt: input.initialPrompt } : {}),
+            ...(input.title ? { title: input.title } : {}),
+          });
+          if (!res.delivered) {
+            return {
+              isError: true,
+              text: "生图工作台卡片发送失败：请确认插件内置回调网关（callback.json）与当前 IM 通道均已就绪。",
               structuredContent: res,
             };
-          },
-        }),
-      );
-    }
+          }
+          return {
+            text: `已发送交互式「生图工作台」卡片到 ${res.chatId ?? "当前会话"}（工作台链接：${res.studioUrl ?? "已内嵌"}）。请告知用户点击卡片打开右侧边栏粘贴/上传参考图并一键生成，或者在群里右键「引用图片 + @我」直接带入参考图。`,
+            structuredContent: res,
+          };
+        },
+      }),
+    );
   }
 
   if (deps.sendCard) {
@@ -912,10 +904,17 @@ export function buildBotAgentTools(deps: BotToolDeps): AgentToolDefinition[] {
             ...(input.actionLabel ? { actionLabel: input.actionLabel } : {}),
             ...(input.footer ? { footer: input.footer } : {}),
           });
-          if (!res.delivered) {
+          if (!res.delivered && !res.queued) {
             return {
               isError: true,
               text: "卡片未能投递：未找到可用的目标会话或通道未就绪。",
+              structuredContent: res,
+            };
+          }
+          deps.onCardSent?.(res);
+          if (res.queued) {
+            return {
+              text: `卡片「${input.title}」已入队等待发送（目标：${res.chatId ?? "当前会话"}），通道恢复或退避窗口到达后将自动投递，请勿重复调用 im_card_send。`,
               structuredContent: res,
             };
           }
@@ -989,5 +988,8 @@ export function buildBotAgentTools(deps: BotToolDeps): AgentToolDefinition[] {
     );
   }
 
-  return filterToolsByPolicy(tools, policy);
+  return filterToolsByPolicy(
+    tools.filter((tool) => activeToolNames.has(tool.name)),
+    policy,
+  );
 }

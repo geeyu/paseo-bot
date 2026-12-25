@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import { Bridge, DeferredTimeoutError, type BridgeDeps } from "../server/bridge.ts";
+import { CallbackServer, type CardActionSpec } from "../server/callback-server.ts";
 import { Router } from "../server/routing.ts";
 import { AgentQueue } from "../server/queue.ts";
 import { StateStore } from "../server/state-store.ts";
@@ -423,4 +424,510 @@ test("异步提问兜底：多于一个未答问题时不猜，按新任务处�
   assert.ok(job);
   assert.equal(job.questionReply, null, "未命中兜底，按新任务建 job");
   h.deferred.stop();
+});
+
+test("跨渠道群聊 HITL Fail-Closed：飞书 oc_xxx 群聊空 operators 时文本审批与卡片回调一律拒绝放行", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-im-bridge-failclosed-"));
+  const sent: (OutboundText & { messageId?: string })[] = [];
+  const respondCalls: unknown[] = [];
+  const registeredSpecs: CardActionSpec[] = [];
+  const state = new StateStore(CONNECTION_ID, root);
+  await state.load();
+  const queue = new AgentQueue();
+  const deferred = new DeferredRegistry({ sweep: async () => false, intervalMs: 60_000 });
+
+  const config = connection({ kind: "agent", agentId: AGENT_ID, sharedHistory: true });
+  config.policy = {
+    ...config.policy,
+    groupAdmission: "everyone",
+    groupUsers: "everyone",
+    operators: [],
+    invocation: "mentions",
+  };
+
+  let bridgeRef: Bridge | null = null;
+  const cbServer = new CallbackServer({
+    config: {
+      enabled: true,
+      host: "127.0.0.1",
+      port: 0,
+      publicBaseUrl: "https://callback.example.com/p/paseo-bot",
+      secret: "fail-closed-group-secret-0123456789",
+    },
+    onAction: async (spec, ctx) => {
+      if (spec.kind === "permission_decision") {
+        await bridgeRef?.handleCardPermissionDecision(spec, ctx);
+      }
+    },
+  });
+  await cbServer.start();
+
+  const permReq = {
+    id: "perm-feishu-empty-op",
+    kind: "tool",
+    name: "bash",
+    title: "执行高危命令",
+    input: { command: "rm -rf /tmp/demo" },
+  };
+  let waitCalls = 0;
+  const fakeApi = {
+    agents: {
+      ref: () => ({
+        id: AGENT_ID,
+        async refresh() {
+          return {
+            agent: {
+              id: AGENT_ID,
+              status: "idle",
+              archivedAt: null,
+              activeTurn: false,
+              workspaceId: "ws-1",
+              cwd: "/tmp",
+              pendingPermissions: null,
+            },
+          };
+        },
+        async send() {},
+        async respondToPermission(payload: unknown) {
+          respondCalls.push(payload);
+        },
+        async waitForFinish() {
+          waitCalls += 1;
+          if (waitCalls === 1) {
+            return {
+              status: "permission",
+              final: { pendingPermissions: [permReq], status: "running" },
+              error: null,
+              lastMessage: null,
+            };
+          }
+          // Stop waiting after permission card is dispatched so the test can exercise approvals cleanly.
+          return { status: "idle", final: null, error: null, lastMessage: "已结束" };
+        },
+        timeline: { refetch: async () => ({ epoch: "e1", entries: [], error: null }) },
+      }),
+    },
+  } as unknown as PaseoApi;
+
+  const adapter: ChannelAdapter = {
+    channel: "feishu",
+    capabilities: {
+      progress: "none",
+      markdown: "native",
+      uploadImage: false,
+      uploadFile: false,
+      reactions: false,
+      typing: false,
+      maxChunkChars: 4000,
+      threads: false,
+      interactiveCards: true,
+    },
+    async sendText(outbound: OutboundText): Promise<SendResult> {
+      const messageId = `fs-out-${sent.length + 1}`;
+      sent.push({ ...outbound, messageId });
+      return { messageId };
+    },
+    async start() {},
+    async stop() {},
+  };
+
+  const bridge = new Bridge(
+    {
+      connectionId: CONNECTION_ID,
+      config: () => config,
+      adapter: () => adapter,
+      state,
+      queue,
+      daemon: () => Promise.resolve(fakeApi),
+      settings: async () => imSettings.schema.parse({}),
+      deferred: { track: (id) => deferred.track(id), resolve: (id) => deferred.resolve(id) },
+      signal: new AbortController().signal,
+      log: () => {},
+      cardActions: {
+        get active() {
+          return cbServer.active;
+        },
+        createGroupId: () => cbServer.createGroupId(),
+        registerAction: (groupId, spec) => {
+          registeredSpecs.push(spec);
+          return cbServer.registerAction(groupId, spec);
+        },
+        attachMessageId: (groupId, msgId) => cbServer.attachMessageId(groupId, msgId),
+      },
+    },
+    new Router(() => Promise.resolve(fakeApi)),
+  );
+  bridgeRef = bridge;
+
+  try {
+    // 1. 飞书群聊（chatId 为裸 oc_xxx，不带 group: 前缀）触发高危审批
+    await bridge.handle({
+      channel: "feishu",
+      connectionId: CONNECTION_ID,
+      kind: "group",
+      chatId: "oc_feishu_grp_001",
+      senderId: "ou_member_1",
+      messageId: "m-fc-1",
+      timestamp: Date.now(),
+      text: "帮我清理目录",
+      trigger: { mention: true, replyToBot: false, command: false },
+    });
+    await queue.idle();
+
+    // 校验卡片注册参数：必须为 isGroup=true 且 allowedActorIds=[]（绝不能是 undefined）
+    const allowSpec = registeredSpecs.find(
+      (s): s is Extract<CardActionSpec, { kind: "permission_decision" }> =>
+        s.kind === "permission_decision" && s.decision === "allow",
+    );
+    assert.ok(allowSpec);
+    assert.equal(allowSpec.isGroup, true);
+    assert.deepEqual(allowSpec.allowedActorIds, []);
+    assert.equal(allowSpec.expectedUserId, undefined);
+
+    const approvalCard = sent.find((m) => m.card?.actions?.length);
+    assert.ok(approvalCard);
+    assert.ok(approvalCard.text.includes("当前群聊未配置管理员（operators）"));
+    assert.ok(approvalCard.card?.footer?.includes("未配置管理员"));
+
+    const pendingCode = Object.keys(state.get().pendingPermissions)[0];
+    assert.ok(pendingCode, "应写入 pendingPermissions");
+
+    // 2. 群成员尝试文本放行 -> 严格 Fail-Closed 拒绝放行并明确回复原因
+    await bridge.handle({
+      channel: "feishu",
+      connectionId: CONNECTION_ID,
+      kind: "group",
+      chatId: "oc_feishu_grp_001",
+      senderId: "ou_member_1",
+      messageId: "m-fc-text-allow",
+      timestamp: Date.now(),
+      text: `允许 #${pendingCode}`,
+      trigger: { mention: true, replyToBot: false, command: false },
+    });
+    assert.equal(respondCalls.length, 0);
+    assert.ok(
+      sent.some((m) =>
+        m.text.includes("当前群聊未配置管理员（operators），安全策略已禁止放行高危操作审批；请先在机器人策略中添加管理员 ID。"),
+      ),
+    );
+
+    // 3. 群成员点击卡片按钮回调 -> CallbackServer 返回 403 且不消费按钮组
+    const allowExtra = approvalCard.card!.actions!.find((a) => a.id === "approve_perm")!.extra;
+    const cbResp = await fetch(`http://127.0.0.1:${cbServer.boundPort!}/yach/action`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ current_user_id: "ou_member_1", extra: allowExtra }),
+    });
+    assert.equal(cbResp.status, 403);
+    assert.equal(respondCalls.length, 0);
+
+    // 4. 直接调用 Bridge.handleCardPermissionDecision 同样严格 Fail-Closed 拒绝放行
+    const sentBeforeDirect = sent.length;
+    await bridge.handleCardPermissionDecision(allowSpec, {
+      actionId: "a1",
+      groupId: "g1",
+      messageId: "m1",
+      actorUserId: "ou_member_1",
+      actorUserName: "普通群成员",
+      sessionId: "oc_feishu_grp_001",
+      sessionType: "2",
+      element: {},
+    });
+    assert.equal(respondCalls.length, 0);
+    assert.ok(
+      sent
+        .slice(sentBeforeDirect)
+        .some((m) =>
+          m.text.includes("当前群聊未配置管理员（operators），安全策略已禁止放行高危操作审批；请先在机器人策略中添加管理员 ID。"),
+        ),
+    );
+  } finally {
+    deferred.stop();
+    await cbServer.stop();
+  }
+});
+
+test("跨渠道群聊 HITL：非 group: 前缀群聊（飞书 oc_xxx）正确触发 operators 管理员校验", async () => {
+  const h = await harness({
+    policyOperators: ["ou_admin_1"],
+    policyOverrides: {
+      groupAdmission: "everyone",
+      groupUsers: "everyone",
+      invocation: "mentions",
+    },
+  });
+
+  await h.state.mutate((draft) => {
+    draft.pendingPermissions.CAFE01 = {
+      code: "CAFE01",
+      requestId: "req-feishu-grp-2",
+      agentId: AGENT_ID,
+      chatId: "oc_feishu_grp_002",
+      conversationKey: "group:oc_feishu_grp_002",
+      operationLabel: "bash: deploy",
+      riskLevel: "high",
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 300_000,
+    };
+  });
+
+  const legacySpecWithoutIsGroup: Extract<CardActionSpec, { kind: "permission_decision" }> = {
+    kind: "permission_decision",
+    connectionId: CONNECTION_ID,
+    chatId: "oc_feishu_grp_002", // 无 group: 前缀，依赖 pending.conversationKey 识别群聊
+    agentId: AGENT_ID,
+    requestId: "req-feishu-grp-2",
+    decision: "allow",
+    operationLabel: "bash: deploy",
+    cardTitle: "高危操作审批",
+    cardBody: "deploy",
+  };
+
+  // 1. 普通群成员点卡片（即使 spec 无 group: 前缀且未设 isGroup）-> 被拦！
+  await h.bridge.handleCardPermissionDecision(legacySpecWithoutIsGroup, {
+    actionId: "a-non-admin",
+    groupId: "g-2",
+    messageId: "m-2",
+    actorUserId: "ou_member_9",
+    actorUserName: "普通成员",
+    sessionId: "oc_feishu_grp_002",
+    sessionType: "2",
+    element: {},
+  });
+  assert.equal(h.agentCalls.respond.length, 0, "飞书 oc_xxx 群聊非管理员点击卡片必须被拦截");
+
+  // 2. 普通群成员发文本审批 -> 被拦！
+  await h.bridge.handle({
+    channel: "feishu",
+    connectionId: CONNECTION_ID,
+    kind: "group",
+    chatId: "oc_feishu_grp_002",
+    senderId: "ou_member_9",
+    messageId: "m-non-admin-txt",
+    timestamp: Date.now(),
+    text: "允许 #CAFE01",
+    trigger: { mention: true, replyToBot: false, command: false },
+  });
+  assert.equal(h.agentCalls.respond.length, 0);
+  assert.ok(h.sent.some((m) => m.text.includes("无权审批")));
+
+  // 3. 配置的管理员点卡片 -> 放行成功！
+  await h.bridge.handleCardPermissionDecision(
+    { ...legacySpecWithoutIsGroup, isGroup: true },
+    {
+      actionId: "a-admin",
+      groupId: "g-2",
+      messageId: "m-2",
+      actorUserId: "ou_admin_1",
+      actorUserName: "管理员",
+      sessionId: "oc_feishu_grp_002",
+      sessionType: "2",
+      element: {},
+    },
+  );
+  assert.equal(h.agentCalls.respond.length, 1);
+  assert.deepEqual(h.agentCalls.respond[0], {
+    requestId: "req-feishu-grp-2",
+    response: { behavior: "allow" },
+  });
+  assert.equal(h.state.get().pendingPermissions.CAFE01, undefined);
+  h.deferred.stop();
+});
+
+test("私聊 HITL 卡片审批强制遵循 operators 白名单：普通用户点击被 403 拒且不消费按钮组，管理员点击成功放行", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-im-bridge-dm-op-"));
+  const sent: (OutboundText & { messageId?: string })[] = [];
+  const respondCalls: unknown[] = [];
+  const registeredSpecs: CardActionSpec[] = [];
+  const state = new StateStore(CONNECTION_ID, root);
+  await state.load();
+  const queue = new AgentQueue();
+  const deferred = new DeferredRegistry({ sweep: async () => false, intervalMs: 60_000 });
+
+  const config = connection({ kind: "agent", agentId: AGENT_ID, sharedHistory: false });
+  config.policy = {
+    ...config.policy,
+    directMessages: "everyone",
+    operators: ["uid_owner", "uid_owner_2"],
+  };
+
+  let bridgeRef: Bridge | null = null;
+  const cbServer = new CallbackServer({
+    config: {
+      enabled: true,
+      host: "127.0.0.1",
+      port: 0,
+      publicBaseUrl: "https://callback.example.com/p/paseo-bot",
+      secret: "dm-operator-allowlist-secret-0123456789",
+    },
+    onAction: async (spec, ctx) => {
+      if (spec.kind === "permission_decision") {
+        await bridgeRef?.handleCardPermissionDecision(spec, ctx);
+      }
+    },
+  });
+  await cbServer.start();
+
+  const permReq = {
+    id: "perm-dm-operator-check",
+    kind: "tool",
+    name: "bash",
+    title: "执行敏感操作",
+    input: { command: "rm -rf /tmp/sensitive" },
+  };
+  let waitCalls = 0;
+  const fakeApi = {
+    agents: {
+      ref: () => ({
+        id: AGENT_ID,
+        async refresh() {
+          return {
+            agent: {
+              id: AGENT_ID,
+              status: "idle",
+              archivedAt: null,
+              activeTurn: false,
+              workspaceId: "ws-1",
+              cwd: "/tmp",
+              pendingPermissions: null,
+            },
+          };
+        },
+        async send() {},
+        async respondToPermission(payload: unknown) {
+          respondCalls.push(payload);
+        },
+        async waitForFinish() {
+          waitCalls += 1;
+          if (waitCalls === 1) {
+            return {
+              status: "permission",
+              final: { pendingPermissions: [permReq], status: "running" },
+              error: null,
+              lastMessage: null,
+            };
+          }
+          return { status: "idle", final: null, error: null, lastMessage: "已结束" };
+        },
+        timeline: { refetch: async () => ({ epoch: "e1", entries: [], error: null }) },
+      }),
+    },
+  } as unknown as PaseoApi;
+
+  const adapter: ChannelAdapter = {
+    channel: "feishu",
+    capabilities: {
+      progress: "none",
+      markdown: "native",
+      uploadImage: false,
+      uploadFile: false,
+      reactions: false,
+      typing: false,
+      maxChunkChars: 4000,
+      threads: false,
+      interactiveCards: true,
+    },
+    async sendText(outbound: OutboundText): Promise<SendResult> {
+      const messageId = `dm-out-${sent.length + 1}`;
+      sent.push({ ...outbound, messageId });
+      return { messageId };
+    },
+    async start() {},
+    async stop() {},
+  };
+
+  const bridge = new Bridge(
+    {
+      connectionId: CONNECTION_ID,
+      config: () => config,
+      adapter: () => adapter,
+      state,
+      queue,
+      daemon: () => Promise.resolve(fakeApi),
+      settings: async () => imSettings.schema.parse({}),
+      deferred: { track: (id) => deferred.track(id), resolve: (id) => deferred.resolve(id) },
+      signal: new AbortController().signal,
+      log: () => {},
+      cardActions: {
+        get active() {
+          return cbServer.active;
+        },
+        createGroupId: () => cbServer.createGroupId(),
+        registerAction: (groupId, spec) => {
+          registeredSpecs.push(spec);
+          return cbServer.registerAction(groupId, spec);
+        },
+        attachMessageId: (groupId, msgId) => cbServer.attachMessageId(groupId, msgId),
+      },
+    },
+    new Router(() => Promise.resolve(fakeApi)),
+  );
+  bridgeRef = bridge;
+
+  try {
+    // 普通用户在 directMessages="everyone" 的私聊中触发高危操作审批卡片
+    await bridge.handle({
+      channel: "feishu",
+      connectionId: CONNECTION_ID,
+      kind: "dm",
+      chatId: "uid_member",
+      senderId: "uid_member",
+      messageId: "m-dm-op-1",
+      timestamp: Date.now(),
+      text: "帮我删掉敏感目录",
+      trigger: { mention: false, replyToBot: false, command: false },
+    });
+    await queue.idle();
+
+    const allowSpec = registeredSpecs.find(
+      (s): s is Extract<CardActionSpec, { kind: "permission_decision" }> =>
+        s.kind === "permission_decision" && s.decision === "allow",
+    );
+    assert.ok(allowSpec);
+    assert.equal(allowSpec.isGroup, false);
+    assert.deepEqual(allowSpec.allowedActorIds, ["uid_owner", "uid_owner_2"]);
+    assert.equal(allowSpec.expectedUserId, undefined, "配置 operators 时不得设置单个 expectedUserId 绕过或锁死其他管理员");
+
+    const approvalCard = sent.find((m) => m.card?.actions?.length);
+    assert.ok(approvalCard);
+    const allowExtra = approvalCard.card!.actions!.find((a) => a.id === "approve_perm")!.extra;
+
+    // 1. 普通发起人点击按钮 -> CallbackServer 必须返回 403 且不消费按钮组
+    const memberResp = await fetch(`http://127.0.0.1:${cbServer.boundPort!}/yach/action`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ current_user_id: "uid_member", extra: allowExtra }),
+    });
+    assert.equal(memberResp.status, 403);
+    assert.equal(respondCalls.length, 0);
+
+    // 2. 直接调用 Bridge.handleCardPermissionDecision 也必须拦截非管理员（与文本审批口径一致）
+    await bridge.handleCardPermissionDecision(allowSpec, {
+      actionId: "a-dm-member",
+      groupId: "g-dm",
+      messageId: "m-dm",
+      actorUserId: "uid_member",
+      actorUserName: "普通用户",
+      sessionId: "uid_member",
+      sessionType: "1",
+      element: {},
+    });
+    assert.equal(respondCalls.length, 0);
+
+    // 3. 任意配置的管理员点击同一个按钮（此前未被普通用户消费）-> 返回 200 且成功放行
+    const ownerResp = await fetch(`http://127.0.0.1:${cbServer.boundPort!}/yach/action`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ current_user_id: "uid_owner_2", current_user_name: "管理员2", extra: allowExtra }),
+    });
+    assert.equal(ownerResp.status, 200);
+    assert.equal(respondCalls.length, 1);
+    assert.deepEqual(respondCalls[0], {
+      requestId: "perm-dm-operator-check",
+      response: { behavior: "allow" },
+    });
+  } finally {
+    deferred.stop();
+    await cbServer.stop();
+  }
 });

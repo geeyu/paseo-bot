@@ -100,6 +100,135 @@ export interface ExtractMarkdownImagesOptions {
   stripUnresolved?: boolean;
 }
 
+interface FenceState {
+  char: string;
+  length: number;
+}
+
+function updateFenceState(
+  line: string,
+  activeFence: FenceState | null,
+): { isFenceLine: boolean; nextFence: FenceState | null } {
+  const fenceMatch = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!fenceMatch) return { isFenceLine: false, nextFence: activeFence };
+  const marker = fenceMatch[1]!;
+  const char = marker[0]!;
+  const rest = fenceMatch[2] ?? "";
+  if (!activeFence) {
+    if (char === "`" && rest.includes("`")) {
+      return { isFenceLine: false, nextFence: null };
+    }
+    return { isFenceLine: true, nextFence: { char, length: marker.length } };
+  }
+  if (activeFence.char === char && marker.length >= activeFence.length && /^\s*$/.test(rest)) {
+    return { isFenceLine: true, nextFence: null };
+  }
+  return { isFenceLine: false, nextFence: activeFence };
+}
+
+interface TransformMarkdownImagesOptions {
+  baseDir?: string | null;
+  stripUnresolved?: boolean;
+  onImage: (image: { alt: string; source: string; kind: "remote" | "local" | "data" }) => string;
+}
+
+/**
+ * Shared line-and-code-span walker that visits Markdown images and raw HTML `<img>`
+ * tags strictly outside fenced (` ``` ` / `~~~`) and inline (`` `...` ``) code.
+ */
+function transformMarkdownImagesOutsideCode(
+  markdown: string,
+  options: TransformMarkdownImagesOptions,
+): string {
+  const lines = markdown.split(/\r?\n/);
+  const outputLines: string[] = [];
+  let activeFence: FenceState | null = null;
+
+  for (const line of lines) {
+    const fence = updateFenceState(line, activeFence);
+    if (fence.isFenceLine) {
+      activeFence = fence.nextFence;
+      outputLines.push(line);
+      continue;
+    }
+    if (activeFence) {
+      outputLines.push(line);
+      continue;
+    }
+
+    // Split by inline code spans so `` `![alt](url)` `` stays untouched.
+    const parts = line.split(/(`+[^`]*`+)/g);
+    let lineTouched = false;
+    const rebuilt = parts
+      .map((part, index) => {
+        if (index % 2 === 1) return part; // inline code span
+        // Do not strip clickable badge images `[![alt](img)](href)`
+        let next = part.replace(/(?<!\[)!\[([^\]]*)\]\(([^)\n]+)\)/g, (full, alt: string, rawTarget: string) => {
+          const classified = classifyImageSource(rawTarget, options.baseDir);
+          if (!classified) {
+            if (!options.stripUnresolved) return full;
+            lineTouched = true;
+            return "";
+          }
+          lineTouched = true;
+          return options.onImage({ alt, source: classified.source, kind: classified.kind });
+        });
+        next = next.replace(HTML_IMG_TAG_RE, (full, d1?: string, d2?: string, d3?: string) => {
+          const rawSrc = (d1 ?? d2 ?? d3 ?? "").trim();
+          const altMatch = HTML_ALT_ATTR_RE.exec(full);
+          const alt = (altMatch?.[1] ?? altMatch?.[2] ?? "").trim();
+          const classified = classifyImageSource(rawSrc, options.baseDir);
+          if (!classified) {
+            if (!options.stripUnresolved) return full;
+            lineTouched = true;
+            return "";
+          }
+          lineTouched = true;
+          return options.onImage({ alt, source: classified.source, kind: classified.kind });
+        });
+        return next;
+      })
+      .join("");
+
+    if (lineTouched && !rebuilt.trim()) {
+      continue; // Drop now-empty standalone image line
+    }
+    outputLines.push(rebuilt);
+  }
+
+  return outputLines.join("\n").replace(/\n{3,}/g, "\n\n");
+}
+
+/**
+ * Mask fenced code blocks and closed inline code spans with spaces while preserving
+ * exact character offsets and newlines, and report whether the text ends inside an open fence.
+ */
+function maskCodeForPendingTokenScan(text: string): { masked: string; inFence: boolean } {
+  const segments = text.split("\n");
+  let activeFence: FenceState | null = null;
+  const maskedLines: string[] = [];
+
+  for (const rawLine of segments) {
+    const hasCr = rawLine.endsWith("\r");
+    const line = hasCr ? rawLine.slice(0, -1) : rawLine;
+    const suffix = hasCr ? "\r" : "";
+    const fence = updateFenceState(line, activeFence);
+    if (fence.isFenceLine) {
+      activeFence = fence.nextFence;
+      maskedLines.push(" ".repeat(line.length) + suffix);
+      continue;
+    }
+    if (activeFence) {
+      maskedLines.push(" ".repeat(line.length) + suffix);
+      continue;
+    }
+    const maskedLine = line.replace(/`+[^`]*`+/g, (match) => " ".repeat(match.length));
+    maskedLines.push(maskedLine + suffix);
+  }
+
+  return { masked: maskedLines.join("\n"), inFence: activeFence !== null };
+}
+
 /**
  * Extract Markdown images (`![alt](url-or-local-path-or-data-uri)`) and raw HTML `<img>` tags
  * outside fenced and inline code blocks so IM channels can host/upload them reliably instead of
@@ -118,92 +247,36 @@ export function extractMarkdownImages(
 
   const images: ExtractedMarkdownImage[] = [];
   const seen = new Set<string>();
-  const lines = markdown.split(/\r?\n/);
-  const outputLines: string[] = [];
-  let activeFence: string | null = null;
 
-  const recordImage = (alt: string, classified: { source: string; kind: "remote" | "local" | "data" }) => {
-    if (!seen.has(classified.source)) {
-      seen.add(classified.source);
-      images.push({ alt: alt.trim(), source: classified.source, kind: classified.kind });
-    }
-  };
-
-  for (const line of lines) {
-    const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
-    if (fenceMatch) {
-      const marker = fenceMatch[1]![0]!;
-      if (!activeFence) {
-        activeFence = marker;
-      } else if (activeFence === marker) {
-        activeFence = null;
+  const cleanedText = transformMarkdownImagesOutsideCode(markdown, {
+    baseDir: options.baseDir,
+    stripUnresolved: options.stripUnresolved,
+    onImage: (img) => {
+      if (!seen.has(img.source)) {
+        seen.add(img.source);
+        images.push({ alt: img.alt.trim(), source: img.source, kind: img.kind });
       }
-      outputLines.push(line);
-      continue;
-    }
+      return "";
+    },
+  }).trim();
 
-    if (activeFence) {
-      outputLines.push(line);
-      continue;
-    }
-
-    // Split by inline code spans so `` `![alt](url)` `` stays untouched.
-    const parts = line.split(/(`+[^`]*`+)/g);
-    let lineExtracted = false;
-    const rebuilt = parts
-      .map((part, index) => {
-        if (index % 2 === 1) return part; // inline code span
-        // Do not strip clickable badge images `[![alt](img)](href)`
-        let next = part.replace(/(?<!\[)!\[([^\]]*)\]\(([^)\n]+)\)/g, (full, alt: string, rawTarget: string) => {
-          const classified = classifyImageSource(rawTarget, options.baseDir);
-          if (!classified) {
-            if (!options.stripUnresolved) return full;
-            lineExtracted = true;
-            return "";
-          }
-          lineExtracted = true;
-          recordImage(alt, classified);
-          return "";
-        });
-        next = next.replace(HTML_IMG_TAG_RE, (full, d1?: string, d2?: string, d3?: string) => {
-          const rawSrc = (d1 ?? d2 ?? d3 ?? "").trim();
-          const altMatch = HTML_ALT_ATTR_RE.exec(full);
-          const alt = (altMatch?.[1] ?? altMatch?.[2] ?? "").trim();
-          const classified = classifyImageSource(rawSrc, options.baseDir);
-          if (!classified) {
-            if (!options.stripUnresolved) return full;
-            lineExtracted = true;
-            return "";
-          }
-          lineExtracted = true;
-          recordImage(alt, classified);
-          return "";
-        });
-        return next;
-      })
-      .join("");
-
-    if (lineExtracted && !rebuilt.trim()) {
-      continue; // Drop now-empty standalone image line
-    }
-    outputLines.push(rebuilt);
-  }
-
-  const cleanedText = outputLines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
   return { cleanedText, images };
 }
 
 /**
  * Detect whether `text` ends with an incomplete Markdown image `![alt](...` or
- * raw `<img ...` tag so streaming relays can buffer just that tail until complete
- * instead of flushing broken fragments into append-only stream cards.
+ * raw `<img ...` tag outside fenced/inline code blocks so streaming relays can
+ * buffer just that tail until complete without blocking on code examples.
  */
 export function findPendingImageTokenStart(text: string): number {
   if (!text) return -1;
+  const { masked, inFence } = maskCodeForPendingTokenScan(text);
+  if (inFence) return -1;
+
   // Check trailing Markdown image prefix `![`
-  const mdIdx = text.lastIndexOf("![");
+  const mdIdx = masked.lastIndexOf("![");
   if (mdIdx >= 0) {
-    const tail = text.slice(mdIdx);
+    const tail = masked.slice(mdIdx);
     const maxWindow = tail.includes("data:image/") ? 32_768 : 1_024;
     if (tail.length <= maxWindow && !tail.includes("\n\n")) {
       const complete = /^!\[[^\]]*\]\([^)\n]+\)/.test(tail);
@@ -211,10 +284,10 @@ export function findPendingImageTokenStart(text: string): number {
     }
   }
   // Check trailing raw HTML `<img ` prefix
-  const lower = text.toLowerCase();
+  const lower = masked.toLowerCase();
   const imgIdx = lower.lastIndexOf("<img");
   if (imgIdx >= 0) {
-    const tail = text.slice(imgIdx);
+    const tail = masked.slice(imgIdx);
     const maxWindow = tail.includes("data:image/") ? 32_768 : 1_024;
     if (tail.length <= maxWindow && !tail.includes(">")) {
       return imgIdx;
@@ -280,7 +353,7 @@ export async function prepareOutboundImages(
   // Publish local & data-URI images into built-in gateway `shared-media/` when active.
   const hostedBySource = new Map<string, string>();
   const allowedRoots = [options.baseDir ?? "", ...(options.allowedLocalDirs ?? [])].filter((r) => Boolean(r?.trim()));
-  const checkLocalContainment = Boolean(options.enforceLocalContainment) || allowedRoots.length > 0;
+  const checkLocalContainment = options.enforceLocalContainment ?? allowedRoots.length > 0;
   const publisher = options.mediaPublisher?.active ? options.mediaPublisher : null;
   const acceptedImages: ExtractedMarkdownImage[] = [];
   for (const img of images) {
@@ -317,64 +390,14 @@ export async function prepareOutboundImages(
     return "";
   };
 
-  const lines = markdown.split(/\r?\n/);
-  const outputLines: string[] = [];
-  let activeFence: string | null = null;
-
-  for (const line of lines) {
-    const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
-    if (fenceMatch) {
-      const marker = fenceMatch[1]![0]!;
-      if (!activeFence) activeFence = marker;
-      else if (activeFence === marker) activeFence = null;
-      outputLines.push(line);
-      continue;
-    }
-    if (activeFence) {
-      outputLines.push(line);
-      continue;
-    }
-
-    const parts = line.split(/(`+[^`]*`+)/g);
-    let lineTouched = false;
-    const rebuilt = parts
-      .map((part, index) => {
-        if (index % 2 === 1) return part;
-        let next = part.replace(/(?<!\[)!\[([^\]]*)\]\(([^)\n]+)\)/g, (full, alt: string, rawTarget: string) => {
-          const classified = classifyImageSource(rawTarget, options.baseDir);
-          if (!classified) {
-            if (!options.stripUnresolved) return full;
-            lineTouched = true;
-            return "";
-          }
-          lineTouched = true;
-          return formatReplacement(alt, classified.source);
-        });
-        next = next.replace(HTML_IMG_TAG_RE, (full, d1?: string, d2?: string, d3?: string) => {
-          const rawSrc = (d1 ?? d2 ?? d3 ?? "").trim();
-          const altMatch = HTML_ALT_ATTR_RE.exec(full);
-          const alt = (altMatch?.[1] ?? altMatch?.[2] ?? "").trim();
-          const classified = classifyImageSource(rawSrc, options.baseDir);
-          if (!classified) {
-            if (!options.stripUnresolved) return full;
-            lineTouched = true;
-            return "";
-          }
-          lineTouched = true;
-          return formatReplacement(alt, classified.source);
-        });
-        return next;
-      })
-      .join("");
-
-    if (lineTouched && !rebuilt.trim()) {
-      continue;
-    }
-    outputLines.push(rebuilt);
-  }
+  const text = transformMarkdownImagesOutsideCode(markdown, {
+    baseDir: options.baseDir,
+    stripUnresolved: options.stripUnresolved,
+    onImage: (img) => formatReplacement(img.alt, img.source),
+  });
 
   return {
-    text: outputLines.join("\n").replace(/\n{3,}/g, "\n\n"),
+    text,
     images: acceptedImages,
   };
 }

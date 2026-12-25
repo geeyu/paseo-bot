@@ -4,6 +4,7 @@
  */
 import { extname } from "node:path";
 import { UserFacingError } from "../../../shared/errors.ts";
+import { classifyDeliveryError } from "../errors.ts";
 import { loadPackage } from "../runtime-loader.ts";
 import { timeoutSignal } from "../middleware.ts";
 
@@ -177,13 +178,18 @@ export class YachApiError extends Error {
   readonly code: number | null;
   readonly httpStatus: number | null;
   readonly endpoint: string;
+  readonly retryAfterMs: number | null;
 
-  constructor(message: string, details: { endpoint: string; code?: number | null; httpStatus?: number | null }) {
+  constructor(
+    message: string,
+    details: { endpoint: string; code?: number | null; httpStatus?: number | null; retryAfterMs?: number | null },
+  ) {
     super(message);
     this.name = "YachApiError";
     this.endpoint = details.endpoint;
     this.code = details.code ?? null;
     this.httpStatus = details.httpStatus ?? null;
+    this.retryAfterMs = details.retryAfterMs ?? null;
   }
 }
 
@@ -331,9 +337,31 @@ export class YachApiClient {
     const token = data.obj.access_token;
     const expiredSec = Number(data.obj.expired_time ?? 0);
     this.#token = token;
-    this.#tokenExpiresAt =
-      expiredSec > 0 ? expiredSec * 1000 - TOKEN_REFRESH_LEAD_MS : this.#now() + 30 * 60_000;
+    if (Number.isFinite(expiredSec) && expiredSec > 0) {
+      this.#tokenExpiresAt =
+        expiredSec < 1_000_000_000
+          ? this.#now() + expiredSec * 1000 - TOKEN_REFRESH_LEAD_MS
+          : expiredSec * 1000 - TOKEN_REFRESH_LEAD_MS;
+    } else {
+      this.#tokenExpiresAt = this.#now() + 30 * 60_000;
+    }
     return token;
+  }
+
+  /** 当服务端提前使 access_token 失效（如被其他客户端顶掉）时，强刷令牌并原地重试一次。 */
+  async #withTokenRetry<T>(fn: (token: string) => Promise<T>): Promise<T> {
+    const token = await this.getAccessToken();
+    try {
+      return await fn(token);
+    } catch (error) {
+      if (classifyDeliveryError("yach", error).errorClass !== "AUTH_REFRESHABLE") {
+        throw error;
+      }
+      this.#token = null;
+      this.#tokenExpiresAt = 0;
+      const refreshedToken = await this.getAccessToken(true);
+      return fn(refreshedToken);
+    }
   }
 
   async sendMessage(params: {
@@ -341,44 +369,50 @@ export class YachApiClient {
     conversationType: YachConversationType;
     payload: YachMessagePayload;
   }): Promise<string | undefined> {
-    const token = await this.getAccessToken();
-    const isGroup = params.conversationType === "2";
-    const endpoint = isGroup ? "/group/robot/message/send" : "/v1/single/message/send";
-    const url = `${this.#baseUrl}${endpoint}?access_token=${encodeURIComponent(token)}`;
-    const body = new URLSearchParams(
-      isGroup
-        ? { group_id: params.toId, message: JSON.stringify(params.payload) }
-        : { to_user_id: params.toId, message: JSON.stringify(params.payload) },
-    );
-    const response = await this.#request(endpoint, url, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: body.toString(),
+    return this.#withTokenRetry(async (token) => {
+      const isGroup = params.conversationType === "2";
+      const endpoint = isGroup ? "/group/robot/message/send" : "/v1/single/message/send";
+      const url = `${this.#baseUrl}${endpoint}?access_token=${encodeURIComponent(token)}`;
+      const body = new URLSearchParams(
+        isGroup
+          ? { group_id: params.toId, message: JSON.stringify(params.payload) }
+          : { to_user_id: params.toId, message: JSON.stringify(params.payload) },
+      );
+      const response = await this.#request(endpoint, url, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: body.toString(),
+      });
+      const rawText = await response.text();
+      let result: { code?: number; msg?: string; obj?: { yachMid?: string | number; msgId?: string | number } };
+      try {
+        result = JSON.parse(rawText) as typeof result;
+      } catch {
+        throw new YachApiError(`知音楼接口 ${endpoint} 返回非 JSON 响应`, {
+          endpoint,
+          httpStatus: response.status,
+        });
+      }
+      if (result.code !== 200) {
+        throw new YachApiError(`知音楼发送消息失败（code=${result.code ?? "unknown"}${result.msg ? `: ${result.msg}` : ""}）`, {
+          endpoint,
+          code: result.code ?? null,
+          httpStatus: response.status,
+        });
+      }
+      // Preserve full 64-bit integer precision for pure-numeric `yachMid` and `msgId` snowflakes before JS number rounding,
+      // while using strict JSON value boundaries so non-numeric strings like "12345abc" fall back to JSON.parse verbatim.
+      const yachMidMatch = /"yachMid"\s*:\s*(?:"(\d+)"|(\d+)(?=\s*[,}]))/.exec(rawText);
+      const exactYachMid = yachMidMatch?.[1] ?? yachMidMatch?.[2];
+      if (exactYachMid) return exactYachMid;
+      if (result.obj?.yachMid !== undefined && result.obj?.yachMid !== null) {
+        return String(result.obj.yachMid);
+      }
+      const msgIdMatch = /"msgId"\s*:\s*(?:"(\d+)"|(\d+)(?=\s*[,}]))/.exec(rawText);
+      const exactMsgId = msgIdMatch?.[1] ?? msgIdMatch?.[2];
+      if (exactMsgId) return exactMsgId;
+      return result.obj?.msgId !== undefined && result.obj?.msgId !== null ? String(result.obj.msgId) : undefined;
     });
-    const rawText = await response.text();
-    let result: { code?: number; msg?: string; obj?: { yachMid?: string | number; msgId?: string | number } };
-    try {
-      result = JSON.parse(rawText) as typeof result;
-    } catch {
-      throw new YachApiError(`知音楼接口 ${endpoint} 返回非 JSON 响应`, {
-        endpoint,
-        httpStatus: response.status,
-      });
-    }
-    if (result.code !== 200) {
-      throw new YachApiError(`知音楼发送消息失败（code=${result.code ?? "unknown"}${result.msg ? `: ${result.msg}` : ""}）`, {
-        endpoint,
-        code: result.code ?? null,
-        httpStatus: response.status,
-      });
-    }
-    // Preserve full 64-bit integer precision for `yachMid` snowflakes before JS number rounding.
-    const exactYachMid = /"yachMid"\s*:\s*"?(\d+)"?/.exec(rawText)?.[1];
-    if (exactYachMid) return exactYachMid;
-    if (result.obj?.yachMid !== undefined && result.obj?.yachMid !== null) {
-      return String(result.obj.yachMid);
-    }
-    return result.obj?.msgId !== undefined && result.obj?.msgId !== null ? String(result.obj.msgId) : undefined;
   }
 
   /** 原地更新已发送的 `sscard` 互动卡片（当前知音楼接口支持私聊 `conversation_type=1`）。 */
@@ -388,109 +422,114 @@ export class YachApiClient {
     conversationType: YachConversationType;
     payload: YachSscardPayload;
   }): Promise<void> {
-    const token = await this.getAccessToken();
-    const endpoint = "/normal/message/sscard/update";
-    const url = `${this.#baseUrl}${endpoint}?access_token=${encodeURIComponent(token)}`;
-    const body = new URLSearchParams({
-      access_token: token,
-      msg_id: params.msgId,
-      to_id: params.toId,
-      conversation_type: params.conversationType,
-      message: JSON.stringify(params.payload),
-    });
-    const response = await this.#request(endpoint, url, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: body.toString(),
-    });
-    const result = await this.#parseJson<{ code?: number; msg?: string }>(endpoint, response);
-    if (result.code !== 200) {
-      throw new YachApiError(`知音楼更新互动卡片失败（code=${result.code ?? "unknown"}${result.msg ? `: ${result.msg}` : ""}）`, {
-        endpoint,
-        code: result.code ?? null,
-        httpStatus: response.status,
+    return this.#withTokenRetry(async (token) => {
+      const endpoint = "/normal/message/sscard/update";
+      const url = `${this.#baseUrl}${endpoint}?access_token=${encodeURIComponent(token)}`;
+      const body = new URLSearchParams({
+        access_token: token,
+        msg_id: params.msgId,
+        to_id: params.toId,
+        conversation_type: params.conversationType,
+        message: JSON.stringify(params.payload),
       });
-    }
+      const response = await this.#request(endpoint, url, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: body.toString(),
+      });
+      const result = await this.#parseJson<{ code?: number; msg?: string }>(endpoint, response);
+      if (result.code !== 200) {
+        throw new YachApiError(`知音楼更新互动卡片失败（code=${result.code ?? "unknown"}${result.msg ? `: ${result.msg}` : ""}）`, {
+          endpoint,
+          code: result.code ?? null,
+          httpStatus: response.status,
+        });
+      }
+    });
   }
 
   async createStreamCard(params: { toId: string; sessionType: YachConversationType }): Promise<string> {
-    const token = await this.getAccessToken();
-    const endpoint = "/openapi/v2/msg_card/create";
-    const url = `${this.#baseUrl}${endpoint}`;
-    const response = await this.#request(endpoint, url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        access_token: token,
-        to_id: params.toId,
-        session_type: Number.parseInt(params.sessionType, 10),
-      }),
+    return this.#withTokenRetry(async (token) => {
+      const endpoint = "/openapi/v2/msg_card/create";
+      const url = `${this.#baseUrl}${endpoint}`;
+      const response = await this.#request(endpoint, url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          access_token: token,
+          to_id: params.toId,
+          session_type: Number.parseInt(params.sessionType, 10),
+        }),
+      });
+      const rawText = await response.text();
+      let result: { code?: number; msg?: string; obj?: { msg_id?: string | number } };
+      try {
+        result = JSON.parse(rawText) as typeof result;
+      } catch {
+        throw new YachApiError(`知音楼接口 ${endpoint} 返回非 JSON 响应`, {
+          endpoint,
+          httpStatus: response.status,
+        });
+      }
+      const msgIdMatch = /"msg_id"\s*:\s*(?:"(\d+)"|(\d+)(?=\s*[,}]))/.exec(rawText);
+      const exactMsgId = msgIdMatch?.[1] ?? msgIdMatch?.[2];
+      const msgId = exactMsgId || (result.obj?.msg_id !== undefined && result.obj?.msg_id !== null ? String(result.obj.msg_id) : "");
+      if (result.code !== 200 || !msgId) {
+        throw new YachApiError(`知音楼创建流式卡片失败（code=${result.code ?? "unknown"}${result.msg ? `: ${result.msg}` : ""}）`, {
+          endpoint,
+          code: result.code ?? null,
+          httpStatus: response.status,
+        });
+      }
+      return msgId;
     });
-    const rawText = await response.text();
-    let result: { code?: number; msg?: string; obj?: { msg_id?: string | number } };
-    try {
-      result = JSON.parse(rawText) as typeof result;
-    } catch {
-      throw new YachApiError(`知音楼接口 ${endpoint} 返回非 JSON 响应`, {
-        endpoint,
-        httpStatus: response.status,
-      });
-    }
-    const exactMsgId = /"msg_id"\s*:\s*"?(\d+)"?/.exec(rawText)?.[1];
-    const msgId = exactMsgId || (result.obj?.msg_id !== undefined && result.obj?.msg_id !== null ? String(result.obj.msg_id) : "");
-    if (result.code !== 200 || !msgId) {
-      throw new YachApiError(`知音楼创建流式卡片失败（code=${result.code ?? "unknown"}${result.msg ? `: ${result.msg}` : ""}）`, {
-        endpoint,
-        code: result.code ?? null,
-        httpStatus: response.status,
-      });
-    }
-    return msgId;
   }
 
   async pushStreamContent(params: { msgId: string; content: string }): Promise<void> {
-    const token = await this.getAccessToken();
-    const endpoint = "/openapi/v2/msg_content/push";
-    const url = `${this.#baseUrl}${endpoint}`;
-    const response = await this.#request(endpoint, url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        access_token: token,
-        msg_id: params.msgId,
-        msg_content: params.content,
-      }),
-    });
-    const result = await this.#parseJson<{ code?: number; msg?: string }>(endpoint, response);
-    if (result.code !== 200) {
-      throw new YachApiError(`知音楼推送流式内容失败（code=${result.code ?? "unknown"}${result.msg ? `: ${result.msg}` : ""}）`, {
-        endpoint,
-        code: result.code ?? null,
-        httpStatus: response.status,
+    return this.#withTokenRetry(async (token) => {
+      const endpoint = "/openapi/v2/msg_content/push";
+      const url = `${this.#baseUrl}${endpoint}`;
+      const response = await this.#request(endpoint, url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          access_token: token,
+          msg_id: params.msgId,
+          msg_content: params.content,
+        }),
       });
-    }
+      const result = await this.#parseJson<{ code?: number; msg?: string }>(endpoint, response);
+      if (result.code !== 200) {
+        throw new YachApiError(`知音楼推送流式内容失败（code=${result.code ?? "unknown"}${result.msg ? `: ${result.msg}` : ""}）`, {
+          endpoint,
+          code: result.code ?? null,
+          httpStatus: response.status,
+        });
+      }
+    });
   }
 
   async closeStreamCard(msgId: string): Promise<void> {
-    const token = await this.getAccessToken();
-    const endpoint = "/openapi/v2/msg_card/close";
-    const url = `${this.#baseUrl}${endpoint}`;
-    const response = await this.#request(endpoint, url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        access_token: token,
-        msg_id: msgId,
-      }),
-    });
-    const result = await this.#parseJson<{ code?: number; msg?: string }>(endpoint, response);
-    if (result.code !== 200) {
-      throw new YachApiError(`知音楼关闭流式卡片失败（code=${result.code ?? "unknown"}${result.msg ? `: ${result.msg}` : ""}）`, {
-        endpoint,
-        code: result.code ?? null,
-        httpStatus: response.status,
+    return this.#withTokenRetry(async (token) => {
+      const endpoint = "/openapi/v2/msg_card/close";
+      const url = `${this.#baseUrl}${endpoint}`;
+      const response = await this.#request(endpoint, url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          access_token: token,
+          msg_id: msgId,
+        }),
       });
-    }
+      const result = await this.#parseJson<{ code?: number; msg?: string }>(endpoint, response);
+      if (result.code !== 200) {
+        throw new YachApiError(`知音楼关闭流式卡片失败（code=${result.code ?? "unknown"}${result.msg ? `: ${result.msg}` : ""}）`, {
+          endpoint,
+          code: result.code ?? null,
+          httpStatus: response.status,
+        });
+      }
+    });
   }
 
   async toggleExpression(params: {
@@ -500,53 +539,55 @@ export class YachApiClient {
     expression: string;
     fromUserId: string;
   }): Promise<void> {
-    const token = await this.getAccessToken();
-    const endpoint = "/message/expression/add";
-    const expressionSessionType = params.sessionType === "2" ? "1" : "0";
-    const body = new URLSearchParams({
-      access_token: token,
-      session_type: expressionSessionType,
-      msg_id: params.msgId,
-      expression: params.expression,
-      from_userid: params.fromUserId,
-    });
-    if (expressionSessionType === "1") {
-      body.set("session_id", params.sessionId);
-    }
-    const response = await this.#request(endpoint, `${this.#baseUrl}${endpoint}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: body.toString(),
-    });
-    const result = await this.#parseJson<{ code?: number; msg?: string }>(endpoint, response);
-    if (result.code !== 200) {
-      throw new YachApiError(`知音楼表情操作失败（code=${result.code ?? "unknown"}${result.msg ? `: ${result.msg}` : ""}）`, {
-        endpoint,
-        code: result.code ?? null,
-        httpStatus: response.status,
+    return this.#withTokenRetry(async (token) => {
+      const endpoint = "/message/expression/add";
+      const expressionSessionType = params.sessionType === "2" ? "1" : "0";
+      const body = new URLSearchParams({
+        access_token: token,
+        session_type: expressionSessionType,
+        msg_id: params.msgId,
+        expression: params.expression,
+        from_userid: params.fromUserId,
       });
-    }
+      if (expressionSessionType === "1") {
+        body.set("session_id", params.sessionId);
+      }
+      const response = await this.#request(endpoint, `${this.#baseUrl}${endpoint}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: body.toString(),
+      });
+      const result = await this.#parseJson<{ code?: number; msg?: string }>(endpoint, response);
+      if (result.code !== 200) {
+        throw new YachApiError(`知音楼表情操作失败（code=${result.code ?? "unknown"}${result.msg ? `: ${result.msg}` : ""}）`, {
+          endpoint,
+          code: result.code ?? null,
+          httpStatus: response.status,
+        });
+      }
+    });
   }
 
   async getCosCredentials(type: "image" | "security" | "file"): Promise<CosCredentials> {
-    const token = await this.getAccessToken();
-    const endpoint = "/open/sts/get";
-    const url = `${this.#baseUrl}${endpoint}?access_token=${encodeURIComponent(token)}`;
-    const body = new URLSearchParams({ type });
-    const response = await this.#request(endpoint, url, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: body.toString(),
-    });
-    const result = await this.#parseJson<{ code?: number; msg?: string; obj?: CosCredentials }>(endpoint, response);
-    if (result.code !== 200 || !result.obj) {
-      throw new YachApiError(`知音楼获取上传凭证失败（code=${result.code ?? "unknown"}${result.msg ? `: ${result.msg}` : ""}）`, {
-        endpoint,
-        code: result.code ?? null,
-        httpStatus: response.status,
+    return this.#withTokenRetry(async (token) => {
+      const endpoint = "/open/sts/get";
+      const url = `${this.#baseUrl}${endpoint}?access_token=${encodeURIComponent(token)}`;
+      const body = new URLSearchParams({ type });
+      const response = await this.#request(endpoint, url, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: body.toString(),
       });
-    }
-    return result.obj;
+      const result = await this.#parseJson<{ code?: number; msg?: string; obj?: CosCredentials }>(endpoint, response);
+      if (result.code !== 200 || !result.obj) {
+        throw new YachApiError(`知音楼获取上传凭证失败（code=${result.code ?? "unknown"}${result.msg ? `: ${result.msg}` : ""}）`, {
+          endpoint,
+          code: result.code ?? null,
+          httpStatus: response.status,
+        });
+      }
+      return result.obj;
+    });
   }
 
   async uploadMedia(params: {
@@ -610,9 +651,44 @@ export class YachApiClient {
     try {
       const response = await this.#fetch(url, { ...init, signal: combined.signal });
       if (!response.ok) {
-        throw new YachApiError(`知音楼接口 ${endpoint} 返回 HTTP ${response.status}`, {
+        const retryAfterRaw = response.headers.get("retry-after")?.trim() ?? "";
+        let retryAfterMs: number | null = null;
+        if (retryAfterRaw) {
+          const secs = Number(retryAfterRaw);
+          if (Number.isFinite(secs) && secs > 0) {
+            retryAfterMs = Math.round(secs * 1000);
+          } else {
+            const targetTs = Date.parse(retryAfterRaw);
+            if (Number.isFinite(targetTs) && targetTs > this.#now()) {
+              retryAfterMs = Math.round(targetTs - this.#now());
+            }
+          }
+        }
+        let bodyCode: number | null = null;
+        let bodyMsg = "";
+        try {
+          const text = await response.text();
+          if (text) {
+            const parsed = JSON.parse(text) as { code?: unknown; msg?: unknown };
+            if (typeof parsed.code === "number" && Number.isFinite(parsed.code)) {
+              bodyCode = parsed.code;
+            }
+            if (typeof parsed.msg === "string" && parsed.msg.trim()) {
+              bodyMsg = parsed.msg.trim();
+            }
+          }
+        } catch {
+          // ignore non-JSON error body
+        }
+        const suffix =
+          bodyCode !== null || bodyMsg
+            ? `（${[bodyCode !== null ? `code=${bodyCode}` : "", bodyMsg].filter(Boolean).join(": ")}）`
+            : "";
+        throw new YachApiError(`知音楼接口 ${endpoint} 返回 HTTP ${response.status}${suffix}`, {
           endpoint,
+          code: bodyCode,
           httpStatus: response.status,
+          retryAfterMs,
         });
       }
       return response;

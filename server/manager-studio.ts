@@ -6,10 +6,12 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
+import { LRUCache } from "lru-cache";
 import type { Connection } from "../shared/config.ts";
 import { resolveBotConfig } from "../shared/config.ts";
 import { UserFacingError } from "../shared/errors.ts";
 import type { OutboundCard } from "../shared/model.ts";
+import { normalizeChannelTarget } from "./channels/errors.ts";
 import { redactOutboundText } from "./dlp.ts";
 import type {
   StudioGeneratePayload,
@@ -51,7 +53,15 @@ export interface ManagerStudioDeps {
     explicitChatId: string | null,
     rawText: string,
     card?: OutboundCard,
-  ) => Promise<{ delivered: boolean; chatId: string | null; messageId?: string }>;
+    options?: { source?: "card" | "studio"; sourceId?: string; sourceName?: string; dedupeKey?: string },
+  ) => Promise<{
+    delivered: boolean;
+    queued?: boolean;
+    chatId: string | null;
+    messageId?: string;
+    uncertain?: boolean;
+    error?: string;
+  }>;
   paseoUrlForAgent: (agentId?: string | null) => string | undefined;
   makeLogger: (connection: Connection) => (level: "info" | "warn" | "error", message: string) => void;
   emitChange: (reason: string, connectionId?: string | null) => void;
@@ -59,7 +69,7 @@ export interface ManagerStudioDeps {
 
 export class ManagerStudioService {
   private readonly deps: ManagerStudioDeps;
-  private readonly studioJobs = new Map<string, StudioJobSnapshot>();
+  private readonly studioJobs = new LRUCache<string, StudioJobSnapshot>({ max: 100 });
 
   constructor(deps: ManagerStudioDeps) {
     this.deps = deps;
@@ -146,17 +156,24 @@ export class ManagerStudioService {
       ...(safeFooter ? { footer: safeFooter } : {}),
     };
 
-    const delivery = await this.deps.deliverOutboundText(connection, input.chatId ?? null, input.summary, card);
+    const normalizedChatId = normalizeChannelTarget(connection.channel, input.chatId);
+    const delivery = await this.deps.deliverOutboundText(connection, normalizedChatId, safeSummary, card, {
+      source: "card",
+      sourceName: safeTitle.slice(0, 80),
+    });
+    const queued = Boolean(delivery.queued) && !delivery.uncertain;
+    const deliveredOk = (Boolean(delivery.delivered) || queued) && !delivery.uncertain;
     this.deps.runtimeDb.record({
       botId: connection.id,
       kind: "im_out",
-      title: `发送富卡片：${safeTitle.slice(0, 48)}`,
+      title: queued ? `富卡片已入队等待发送：${safeTitle.slice(0, 48)}` : `发送富卡片：${safeTitle.slice(0, 48)}`,
       summary: `${delivery.chatId ?? "未送达"} · ${safeSummary.slice(0, 140)}`,
-      status: delivery.delivered ? "ok" : "error",
+      status: deliveredOk ? "ok" : "error",
     });
     this.deps.emitChange("card_sent", connection.id);
     return {
-      delivered: delivery.delivered,
+      delivered: deliveredOk,
+      ...(delivery.queued !== undefined ? { queued } : {}),
       chatId: delivery.chatId,
       messageId: delivery.messageId ?? null,
       coverImageUrl: coverImageUrl ?? null,
@@ -200,7 +217,9 @@ export class ManagerStudioService {
     if (!this.deps.callbackServer.active) {
       throw new UserFacingError("公网回调与媒体服务未就绪（请先配置 callback.json 的 publicBaseUrl），无法打开生图工作台。");
     }
-    const targetChatId = this.deps.resolveTargetChatIdForSchedule(connection, input.chatId ?? null);
+    const explicitChatId = normalizeChannelTarget(connection.channel, input.chatId);
+    const resolvedChatId = this.deps.resolveTargetChatIdForSchedule(connection, explicitChatId);
+    const targetChatId = normalizeChannelTarget(connection.channel, resolvedChatId);
     if (!targetChatId) {
       return { delivered: false, chatId: null, messageId: null, studioUrl: null };
     }
@@ -220,23 +239,34 @@ export class ManagerStudioService {
       ? `侧边栏上传参考图并生成配图（已预填：${shortPrompt}${input.initialPrompt!.trim().length > 60 ? "…" : ""}）。`
       : "点击下方在侧边栏粘贴或上传参考图，生成后自动回发本群。";
 
-    const delivery = await this.deps.deliverOutboundText(connection, targetChatId, summary, {
-      kind: "notice",
-      style: "action_card",
-      title,
-      actionUrl: session.url,
-      actionLabel: "打开生图工作台",
-    });
+    const delivery = await this.deps.deliverOutboundText(
+      connection,
+      targetChatId,
+      summary,
+      {
+        kind: "notice",
+        style: "action_card",
+        title,
+        actionUrl: session.url,
+        actionLabel: "打开生图工作台",
+      },
+      {
+        source: "studio",
+        sourceId: session.token,
+        sourceName: title,
+      },
+    );
+    const deliveredOk = (Boolean(delivery.delivered) || Boolean(delivery.queued)) && !delivery.uncertain;
 
     this.deps.runtimeDb.record({
       botId: connection.id,
       kind: "im_out",
       title: "发送交互式生图工作台卡片",
       summary: `${targetChatId} · ${session.url}`,
-      status: delivery.delivered ? "ok" : "error",
+      status: deliveredOk ? "ok" : "error",
     });
     return {
-      delivered: delivery.delivered,
+      delivered: deliveredOk,
       chatId: delivery.chatId,
       messageId: delivery.messageId ?? null,
       studioUrl: session.url,
@@ -266,10 +296,6 @@ export class ManagerStudioService {
       }
     }
 
-    if (this.studioJobs.size >= 100) {
-      const oldest = this.studioJobs.keys().next().value;
-      if (oldest) this.studioJobs.delete(oldest);
-    }
     const job: StudioJobSnapshot = {
       jobId,
       token: session.token,
@@ -338,25 +364,58 @@ export class ManagerStudioService {
         const conciseBody = `${metaParts.join(" · ")}，点击查看全部高清图并按需下载。`;
         const targetJumpUrl = galleryUrl ?? firstUrl ?? result.archive?.url;
 
-        const delivery = await this.deps.deliverOutboundText(connection, session.chatId, conciseBody, {
-          kind: "notice",
-          style: "action_card",
-          title: cardTitle,
-          ...(firstUrl ? { coverImageUrl: firstUrl } : {}),
-          ...(targetJumpUrl
-            ? {
-                actionUrl: targetJumpUrl,
-                actionLabel: galleryUrl ? "查看配图详情" : "查看高清原图",
-              }
-            : {}),
-        });
+        const replyChatId = normalizeChannelTarget(connection.channel, session.chatId) ?? session.chatId;
+        let delivery: {
+          delivered: boolean;
+          queued?: boolean;
+          chatId: string | null;
+          messageId?: string;
+          uncertain?: boolean;
+          error?: string;
+        };
+        try {
+          delivery = await this.deps.deliverOutboundText(
+            connection,
+            replyChatId,
+            conciseBody,
+            {
+              kind: "notice",
+              style: "action_card",
+              title: cardTitle,
+              ...(firstUrl ? { coverImageUrl: firstUrl } : {}),
+              ...(targetJumpUrl
+                ? {
+                    actionUrl: targetJumpUrl,
+                    actionLabel: galleryUrl ? "查看配图详情" : "查看高清原图",
+                  }
+                : {}),
+            },
+            {
+              source: "studio",
+              sourceId: jobId,
+              sourceName: cardTitle,
+              dedupeKey: `studio:${session.token}:${jobId}`,
+            },
+          );
+        } catch (err) {
+          delivery = {
+            delivered: false,
+            chatId: replyChatId,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+        const deliveredOk = (Boolean(delivery.delivered) || Boolean(delivery.queued)) && !delivery.uncertain;
 
         this.deps.runtimeDb.record({
           botId: connection.id,
           kind: "im_out",
-          title: `回发配图卡片（${result.images.length} 张）`,
-          summary: `${session.chatId} · msg=${delivery.messageId ?? "-"} · ${galleryUrl ?? firstUrl ?? ""}`.trim(),
-          status: delivery.delivered ? "ok" : "error",
+          title: deliveredOk
+            ? `回发配图卡片（${result.images.length} 张）`
+            : `回发配图卡片失败（${result.images.length} 张）`,
+          summary: deliveredOk
+            ? `${replyChatId} · msg=${delivery.messageId ?? "-"} · ${galleryUrl ?? firstUrl ?? ""}`.trim()
+            : `${replyChatId} · ${delivery.error || (delivery.uncertain ? "送达结果不确定" : "投递未送达")}`.trim(),
+          status: deliveredOk ? "ok" : "error",
           agentId: result.subagentId,
           durationMs: finishedAt - startedAt,
         });
@@ -365,13 +424,13 @@ export class ManagerStudioService {
         updateJob({
           status: "done",
           phase: "done",
-          phaseMessage: delivery.delivered ? "生成完成，已同步配图卡片到群聊" : "生成完成",
+          phaseMessage: deliveredOk ? "生成完成，已同步配图卡片到群聊" : "生成完成（回发群聊卡片失败，可直接在当前页下载）",
           subagentId: result.subagentId,
           provider: result.provider,
           ...(paseoUrl ? { paseoUrl } : {}),
           finishedAt,
           elapsedMs: finishedAt - startedAt,
-          cardDelivered: delivery.delivered,
+          cardDelivered: deliveredOk,
           messageId: delivery.messageId ?? null,
           result: {
             provider: result.provider,
