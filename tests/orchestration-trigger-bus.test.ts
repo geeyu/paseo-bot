@@ -21,7 +21,7 @@ import type { PaseoApi } from "../server/paseo-types.ts";
 import { RuntimeDb } from "../server/runtime-db.ts";
 import { renderToolsMarkdown } from "../server/space-config.ts";
 import type { DispatchPort, OwnerDeliveryMessage, OwnerDeliveryRouter, VerificationGate } from "../server/spi.ts";
-import { classifyManagedTurn, formatCompactTriageBrief } from "../server/tier0-classifier.ts";
+import { classifyManagedTurn, extractWorkerSignalTag, formatCompactTriageBrief } from "../server/tier0-classifier.ts";
 import { buildBotAgentTools } from "../server/tools.ts";
 import { isManagedByPaseoBot, TriggerBus } from "../server/trigger-bus.ts";
 import { applyWorktreeInclude } from "../server/worktree-include.ts";
@@ -1593,5 +1593,16 @@ describe("7. Lazy `im_dispatch_worker` Hiding, SDK `agentId` Capture & Async `im
       db.close();
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("extractWorkerSignalTag handles [PASEO_*] markers, natural Chinese completion, and negation guards", () => {
+    assert.equal(extractWorkerSignalTag("全部检查完毕\n[PASEO_DONE] Round 2 实机验真通过"), "DONE");
+    assert.equal(extractWorkerSignalTag("[PASEO_NEED_HUMAN] 请确认删除生产表"), "NEED_HUMAN");
+    assert.equal(extractWorkerSignalTag("[PASEO_BLOCKED] 缺少上游凭据"), "BLOCKED");
+    assert.equal(extractWorkerSignalTag("[PASEO_PROGRESS] 正在运行回归测试"), "PROGRESS");
+    assert.equal(extractWorkerSignalTag("已完成全部验收步骤，未修改任何文件。"), "DONE");
+    assert.equal(extractWorkerSignalTag("已完成前两步，但 [PASEO_NEED_HUMAN] 需要确认分支"), "NEED_HUMAN");
+    assert.equal(extractWorkerSignalTag("无需人工干预，[PASEO_DONE] 全部通过"), "DONE");
+    assert.equal(extractWorkerSignalTag("任务尚未完成，等待进一步指令"), "UNKNOWN");
   });
 });

@@ -61,20 +61,38 @@ export interface Tier0Decision {
   retryPrompt?: string;
 }
 
-/** Extract standardized tail status marker from worker output. */
+/** Extract standardized tail status marker from worker output (supports both `[PASEO_*]` and plain `[*]` forms). */
 export function extractWorkerSignalTag(text?: string | null): WorkerSignalTag {
   if (!text?.trim()) return "UNKNOWN";
   const tail = text.trim().slice(-600);
-  if (/(?:^|\s|\[)(?:NEED_HUMAN|NEEDS_HUMAN|需要人工|等待人类确认)(?:\]|\s|:|$)/i.test(tail)) {
+  // 1. Explicit protocol markers first (highest precision; NEED_HUMAN / BLOCKED take precedence over DONE).
+  if (/(?:^|\s|\[)(?:PASEO_)?(?:NEED_HUMAN|NEEDS_HUMAN)(?:\]|\s|:|：|$)/i.test(tail)) {
     return "NEED_HUMAN";
   }
-  if (/(?:^|\s|\[)(?:BLOCKED|已阻塞|无法继续)(?:\]|\s|:|$)/i.test(tail)) {
+  if (/(?:^|\s|\[)(?:PASEO_)?BLOCKED(?:\]|\s|:|：|$)/i.test(tail)) {
     return "BLOCKED";
   }
-  if (/(?:^|\s|\[)(?:DONE|COMPLETED|已完成|任务完成)(?:\]|\s|:|$)/i.test(tail)) {
+  if (/(?:^|\s|\[)(?:PASEO_)?(?:DONE|COMPLETED)(?:\]|\s|:|：|$)/i.test(tail)) {
     return "DONE";
   }
-  if (/(?:^|\s|\[)(?:PROGRESS|IN_PROGRESS|进行中)(?:\]|\s|:|$)/i.test(tail)) {
+  if (/(?:^|\s|\[)(?:PASEO_)?(?:PROGRESS|IN_PROGRESS)(?:\]|\s|:|：|$)/i.test(tail)) {
+    return "PROGRESS";
+  }
+  // 2. Natural-language Chinese fallback markers (guarded against negated forms).
+  if (/(?<!无|不|无需|不用)(?:需要人工|等待人类确认|请人工确认)/.test(tail)) {
+    return "NEED_HUMAN";
+  }
+  if (/(?<!未|没有|并未)(?:已阻塞|无法继续)/.test(tail)) {
+    return "BLOCKED";
+  }
+  if (
+    /(?<!未|尚未|没有|并未|仍未)(?:已完成|任务完成)(?=[\s，。；：！!.,;:）)】\]]|$|全部|所有|本次|验收|修改|修复|测试)/.test(
+      tail,
+    )
+  ) {
+    return "DONE";
+  }
+  if (/(?:^|\s|\[)(?:进行中)(?:\]|\s|:|：|$)/.test(tail)) {
     return "PROGRESS";
   }
   return "UNKNOWN";
