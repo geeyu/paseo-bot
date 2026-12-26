@@ -82,6 +82,10 @@ export interface BotToolDeps {
   existingToolNames?: ReadonlySet<string>;
   /** True when `paseo-project-notes` is enabled on this host (closes alphabetical hook-order race where paseo-bot runs before paseo-project-notes). */
   projectNotesInstalled?: boolean;
+  /** True when the current session is a background run (`request.background === true`). */
+  sessionBackground?: boolean;
+  /** Session labels from `agent.open.before` (`request.labels`) used to verify whether `pm_dispatch` will actually be injected. */
+  sessionLabels?: Readonly<Record<string, string>>;
   /** True when remote Paseo hosts are configured so cross-host `im_dispatch_worker` remains available. */
   hasRemoteHosts?: boolean;
   /** Optional SDK DispatchPort backing `im_dispatch_worker` and non-blocking `im_paseo_agent(run)`. */
@@ -93,14 +97,78 @@ export interface BotToolDeps {
 
 export type BotAgentToolDeps = BotToolDeps;
 
+const RESTRICTED_WORKER_DISPATCH_PROFILES = new Set(["ops_triage_readonly", "standard"]);
+const STRICT_NONNEG_INT_RE = /^\d+$/;
+
+/**
+ * Determine whether the current `agent.open.before` session ACTUALLY qualifies for
+ * `paseo-project-notes`'s `pm_dispatch` tool.
+ *
+ * Prevents tool-gating deadlocks where `paseo-bot` suppresses fallback dispatch tools
+ * on hosts with `paseo-project-notes` enabled even though `paseo-project-notes` itself
+ * skips `pm_dispatch` (e.g. `background: true` scheduled/heartbeat/webhook runs, or
+ * direct Paseo UI opens in a bot Space without `im/connection` / `paseo.role="orchestrator"`).
+ */
+export function sessionQualifiesForPmDispatch(input: {
+  background?: boolean;
+  labels?: Readonly<Record<string, string>> | null;
+  existingToolNames?: ReadonlySet<string>;
+  tools?: ReadonlyArray<{ name: string }>;
+}): boolean {
+  if (input.existingToolNames?.has("pm_dispatch")) return true;
+  if (input.tools?.some((t) => t.name === "pm_dispatch")) return true;
+  if (input.background) return false;
+  const labels = input.labels;
+  if (!labels) return false;
+  if (labels["paseo.parent-agent-id"]?.trim()) return false;
+  if (labels["im/subagent"]?.trim()) return false;
+  if (
+    Object.prototype.hasOwnProperty.call(labels, "paseo.dispatch-depth") &&
+    labels["paseo.dispatch-depth"] !== undefined
+  ) {
+    const rawDepth = labels["paseo.dispatch-depth"];
+    if (!STRICT_NONNEG_INT_RE.test(rawDepth) || Number(rawDepth) !== 0) return false;
+  }
+  const policyProfile = labels["im/policy-profile"]?.trim() ?? "";
+  if (RESTRICTED_WORKER_DISPATCH_PROFILES.has(policyProfile)) return false;
+  if (labels["paseo.role"] === "orchestrator") return true;
+  if (Boolean(labels["im/connection"]?.trim())) {
+    return true;
+  }
+  return false;
+}
+
 export function buildBotAgentTools(deps: BotToolDeps): AgentToolDefinition[] {
   const botConfig = resolveBotConfig(deps.bot.bot);
   const spaceCaps = readSpaceCapabilitiesSync(deps.spacePath);
-  // Lazy + config-probed detection (red-team P0-5): combine `request.tools` and host plugin config so
-  // alphabetical hook order (`paseo-bot` < `paseo-project-notes`) never causes `im_dispatch_worker` to leak on same-host setups.
+  const effectiveProfile = botConfig.toolPolicy.profile;
+  const sessionPolicyProfile = deps.sessionLabels?.["im/policy-profile"]?.trim() ?? "";
+  // Restricted profiles (`ops_triage_readonly` / `standard`) stay strictly blocked from
+  // spawning workers regardless of `paseo-project-notes` presence.
+  const isRestrictedWorkerProfile =
+    RESTRICTED_WORKER_DISPATCH_PROFILES.has(effectiveProfile) ||
+    RESTRICTED_WORKER_DISPATCH_PROFILES.has(sessionPolicyProfile);
+
+  // Lazy + session-aware `pm_dispatch` detection:
+  //   - Suppress fallback dispatch ONLY when `pm_dispatch` is already present OR the host has
+  //     `paseo-project-notes` enabled AND this session actually qualifies for `pm_dispatch`.
+  //   - When legacy direct callers omit both `sessionLabels` and `sessionBackground`, fall back
+  //     to `projectNotesInstalled && !isRestrictedWorkerProfile` for backward compatibility.
+  const hasSessionContext = deps.sessionLabels !== undefined || deps.sessionBackground !== undefined;
   const hasPmDispatch =
-    Boolean(deps.existingToolNames?.has("pm_dispatch")) || Boolean(deps.projectNotesInstalled);
-  const allowDispatchWorker = Boolean(deps.dispatchPort) && (!hasPmDispatch || Boolean(deps.hasRemoteHosts));
+    Boolean(deps.existingToolNames?.has("pm_dispatch")) ||
+    (Boolean(deps.projectNotesInstalled) &&
+      (hasSessionContext
+        ? sessionQualifiesForPmDispatch({
+            background: deps.sessionBackground,
+            labels: deps.sessionLabels,
+            existingToolNames: deps.existingToolNames,
+          })
+        : !isRestrictedWorkerProfile));
+  const allowDispatchWorker =
+    !isRestrictedWorkerProfile &&
+    Boolean(deps.dispatchPort) &&
+    (!hasPmDispatch || Boolean(deps.hasRemoteHosts));
   // Single source of truth for effective capabilities: bot.toolPolicy ∩ spaceCaps ∩ runtime deps ∩ allow/deny lists.
   const catalog = resolveEffectiveToolCatalog({
     bot: botConfig,
@@ -672,7 +740,7 @@ export function buildBotAgentTools(deps: BotToolDeps): AgentToolDefinition[] {
             .optional()
             .describe("可选参考图路径（仅限当前 Space 目录内已有图片）"),
         }),
-        async execute(input) {
+        async execute(input, context) {
           try {
             normalizeGeminiImageProvider(input.provider);
           } catch (error) {
@@ -691,6 +759,10 @@ export function buildBotAgentTools(deps: BotToolDeps): AgentToolDefinition[] {
             };
           }
           try {
+            const callerAgentId =
+              typeof context?.agent?.id === "string" && context.agent.id.trim()
+                ? context.agent.id.trim()
+                : undefined;
             const result = await generateImages({
               prompt: input.prompt,
               count: input.count,
@@ -698,6 +770,7 @@ export function buildBotAgentTools(deps: BotToolDeps): AgentToolDefinition[] {
               bundleName: input.bundleName,
               provider: input.provider,
               referenceImages: input.referenceImages,
+              ...(callerAgentId ? { parentAgentId: callerAgentId } : {}),
             });
             const lines = [
               `已通过 Gemini 生图子 Agent（${result.provider}）生成 ${result.images.length} 张图片：`,
@@ -999,8 +1072,9 @@ export function buildBotAgentTools(deps: BotToolDeps): AgentToolDefinition[] {
       ...buildPaseoAdminTools({
         dlp: botConfig.dlp,
         botId: deps.bot.id,
-        dispatchPort: deps.dispatchPort,
+        dispatchPort: isRestrictedWorkerProfile ? undefined : deps.dispatchPort,
         blockSameHostBareRun: hasPmDispatch,
+        blockWorkerSpawn: isRestrictedWorkerProfile,
         onAudit: deps.onSecurityAudit,
       }),
     );

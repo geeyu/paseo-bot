@@ -13,6 +13,9 @@ export const CONVERSATION_LABEL = "im/conversation";
 export const TARGET_CHAT_LABEL = "im/target-chat";
 export const SPACE_LABEL = "im/space";
 export const A2A_TRACE_LABEL = "im/a2a-trace";
+export const POLICY_PROFILE_LABEL = "im/policy-profile";
+export const PASEO_ROLE_LABEL = "paseo.role";
+export const BOT_WORKSPACE_KIND_META_KEY = "paseo-bot.kind";
 export const OWNER_MAIN_CONVERSATION_KEY = "owner:main";
 
 /** Compute a stable fingerprint strictly over Agent-affecting config fields
@@ -183,7 +186,15 @@ export class Router {
         );
       }) as { id?: string } | undefined;
       if (existing?.id) {
-        return { workspace: api.workspaces.ref(existing.id), spacePath: resolvedPath };
+        const existingRef = api.workspaces.ref(existing.id);
+        const existingMeta = (existing as { metadata?: Record<string, unknown> | null }).metadata;
+        if (
+          existingMeta?.[BOT_WORKSPACE_KIND_META_KEY] !== "bot-space" &&
+          typeof existingRef.setMetadata === "function"
+        ) {
+          await existingRef.setMetadata({ [BOT_WORKSPACE_KIND_META_KEY]: "bot-space" }).catch(() => {});
+        }
+        return { workspace: existingRef, spacePath: resolvedPath };
       }
     } catch {
       // Fall through to idempotent workspace creation if listing fails.
@@ -194,10 +205,12 @@ export class Router {
       .digest("hex")
       .slice(0, 10);
     const title = `${config.name} · ${basename(resolvedPath) || "space"}`;
+    const workspaceMetadata = { [BOT_WORKSPACE_KIND_META_KEY]: "bot-space" } as const;
 
     let workspace = await api.workspaces.create({
       idempotencyKey: `im-space-wks:${config.id}:${slug}`,
       title,
+      metadata: workspaceMetadata,
       source: { kind: "directory", path: resolvedPath },
     });
     let snap = await workspace.refresh().catch(() => null);
@@ -206,6 +219,7 @@ export class Router {
       workspace = await api.workspaces.create({
         idempotencyKey: `im-space-wks:${config.id}:${retrySlug}`,
         title,
+        metadata: workspaceMetadata,
         source: { kind: "directory", path: resolvedPath },
       });
       snap = await workspace.refresh().catch(() => null);
@@ -441,14 +455,28 @@ export class Router {
       ...(options?.openVikingApiKey ? { openVikingApiKey: options.openVikingApiKey } : {}),
     }).catch(() => profile.systemPrompt);
 
+    const effectiveProfile = botCfg.toolPolicy.profile;
+    const sanitizedExtraLabels = { ...(options?.extraLabels ?? {}) };
+    delete sanitizedExtraLabels[POLICY_PROFILE_LABEL];
+    if (effectiveProfile !== "personal_admin") {
+      delete sanitizedExtraLabels[PASEO_ROLE_LABEL];
+    }
     const labels: Record<string, string> = {
+      ...sanitizedExtraLabels,
       [CONNECTION_LABEL]: config.id,
       [CONVERSATION_LABEL]: conversationKey,
+      [POLICY_PROFILE_LABEL]: effectiveProfile,
+      ...(effectiveProfile === "personal_admin" ? { [PASEO_ROLE_LABEL]: "orchestrator" } : {}),
       ...(effectiveSpacePath ? { [SPACE_LABEL]: effectiveSpacePath } : {}),
-      ...(options?.extraLabels ?? {}),
     };
 
-    const buildPayload = (idempotencyKey: string) => ({
+    const mirroredMetadata: Record<string, string> = {
+      [CONNECTION_LABEL]: config.id,
+      [POLICY_PROFILE_LABEL]: effectiveProfile,
+      ...(effectiveProfile === "personal_admin" ? { [PASEO_ROLE_LABEL]: "orchestrator" } : {}),
+    };
+
+    const buildPayload = (idempotencyKey: string, includeMetadata = true) => ({
       idempotencyKey,
       ...(options?.background ? { background: true } : {}),
       config: {
@@ -458,6 +486,7 @@ export class Router {
         systemPrompt: composedSystemPrompt,
       },
       labels,
+      ...(includeMetadata ? { metadata: mirroredMetadata } : {}),
       title: `${config.name} · ${title || conversationKey}`,
     });
 
@@ -492,14 +521,28 @@ export class Router {
       return msg.includes("agent_request_key_conflict");
     };
 
+    const isLegacyMetadataRejection = (err: unknown): boolean => {
+      const msg = err instanceof Error ? err.message : String(err);
+      return /unrecognized|unknown.*key|additional.*propert|invalid.*metadata/i.test(msg);
+    };
+
+    const createWithMetadataFallback = async (key: string) => {
+      try {
+        return await workspace.agents.create(buildPayload(key, true));
+      } catch (err) {
+        if (!isLegacyMetadataRejection(err)) throw err;
+        return await workspace.agents.create(buildPayload(key, false));
+      }
+    };
+
     const createWithConflictFallback = async (baseKey: string) => {
       try {
-        return await workspace.agents.create(buildPayload(baseKey));
+        return await createWithMetadataFallback(baseKey);
       } catch (err) {
         if (!isKeyConflict(err)) throw err;
         const rotatedKey = `${baseKey}-c${Date.now().toString(36)}`;
         this.log("warn", `创建会话遇到幂等键冲突（agent_request_key_conflict），自动轮换键重试：${rotatedKey}`);
-        return await workspace.agents.create(buildPayload(rotatedKey));
+        return await createWithMetadataFallback(rotatedKey);
       }
     };
 
@@ -520,6 +563,11 @@ export class Router {
       agent = retry;
     }
     const aliveId = agent.id;
+    // Mirror identity keys to agent.metadata (best-effort) so PluginHookAgent.metadata carries them natively across plugin reloads.
+    const setAgentMeta = (agent as unknown as { setMetadata?: (patch: Record<string, string>) => Promise<void> }).setMetadata;
+    if (typeof setAgentMeta === "function") {
+      await setAgentMeta.call(agent, mirroredMetadata).catch(() => {});
+    }
     this.log("info", `会话 agent 就绪：${aliveId.slice(0, 8)} (conv=${conversationKey.slice(0, 40)})`);
     if (persistConversation) {
       await state.mutate((draft) => {

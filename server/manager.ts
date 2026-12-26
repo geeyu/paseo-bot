@@ -1472,6 +1472,7 @@ export class Manager {
   buildToolsForSessionOpen(request: {
     agentId?: string;
     cwd: string;
+    background?: boolean;
     labels: Readonly<Record<string, string>>;
     tools: AgentToolDefinition[];
   }): AgentToolDefinition[] | null {
@@ -1533,7 +1534,14 @@ export class Manager {
           }
         : {}),
       ...(avail.hasGenerateImages
-        ? { generateImages: (imgInput) => this.generateBotImages({ id: bot.id, ...imgInput }) }
+        ? {
+            generateImages: (imgInput) =>
+              this.generateBotImages({
+                id: bot.id,
+                ...(request.agentId ? { parentAgentId: request.agentId } : {}),
+                ...imgInput,
+              }),
+          }
         : {}),
       ...(avail.hasOpenImageStudio
         ? { openImageStudio: (studioInput) => this.openBotImageStudio({ id: bot.id, ...studioInput }) }
@@ -1541,6 +1549,8 @@ export class Manager {
       openVikingApiKey: this.getCachedOpenVikingApiKey(bot.id),
       existingToolNames: existingNames,
       projectNotesInstalled: this.isProjectNotesEnabledSync(),
+      sessionBackground: Boolean(request.background),
+      sessionLabels: request.labels,
       hasRemoteHosts: this.hasRemoteHostsCache,
       dispatchPort: this.dispatchPort,
       onMemoryChanged: (botId) => {

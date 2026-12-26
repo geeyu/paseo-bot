@@ -48,6 +48,65 @@ const AGENT_LABELS_NEGATIVE_TTL_MS = 5_000;
 const AGENT_REFRESH_TIMEOUT_MS = 5_000;
 const EVALUATING_LEASE_TIMEOUT_MS = 5 * 60_000;
 
+export const PASEO_TASK_TITLE_LABEL = "paseo.task-title";
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function sanitizeTaskTitle(raw?: string | null): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function shortTaskRef(ref?: string | null): string | null {
+  const clean = ref?.trim();
+  if (!clean) return null;
+  return UUID_RE.test(clean) ? clean.slice(0, 8) : clean;
+}
+
+function formatTaskDisplayLabel(
+  taskTitle: string | null | undefined,
+  taskRef: string | null | undefined,
+  agentId: string,
+  fallbackPrefix = "",
+): string {
+  const cleanTitle = sanitizeTaskTitle(taskTitle);
+  if (cleanTitle) return cleanTitle;
+  const cleanRef = taskRef?.trim();
+  if (cleanRef) return cleanRef;
+  return `${fallbackPrefix}${agentId.slice(0, 8)}`;
+}
+
+function buildTriageWakeBrief(
+  facts: ManagedTurnFacts,
+  decision: Tier0Decision,
+  taskTitle: string | null,
+  maxChars = 1_400,
+): string {
+  const base = formatCompactTriageBrief(facts, decision, maxChars);
+  if (!taskTitle) return base;
+  const refHint = shortTaskRef(facts.taskRef);
+  const titleLine = `- 任务: ${taskTitle}${refHint ? ` (${refHint})` : ""}`;
+  const lines = base.split("\n");
+  if (lines.length >= 2) {
+    lines.splice(1, 0, titleLine);
+  } else {
+    lines.unshift(titleLine);
+  }
+  const combined = lines.join("\n");
+  return combined.length <= maxChars ? combined : `${combined.slice(0, maxChars - 12)}\n…(已截断)`;
+}
+
+function formatArchiveWarning(warning: { code?: string; message?: string }): string {
+  const msg = warning.message?.replace(/\s+/g, " ").trim();
+  const code = warning.code?.trim();
+  if (msg && code) return `${msg} [${code}]`;
+  if (msg) return msg;
+  if (code === "project-notes.open-decisions") return "存在未决议设计决策 [project-notes.open-decisions]";
+  if (code === "project_notes_dirty_git_workspace") return "Git 工作区存在未提交或未推送改动 [project_notes_dirty_git_workspace]";
+  if (code === "project-notes.active-tasks-remain") return "共享 Space 仍有未完成任务 [project-notes.active-tasks-remain]";
+  return code || "存在未保存状态";
+}
+
 export interface HookAgentLike {
   id: string;
   workspaceId: string | null;
@@ -597,6 +656,7 @@ export class TriggerBus implements EventIngress {
         this.deps.db.updateTriggerEventAction(turnDedupeKey, "error_fallback");
       }
       this.deps.log?.("warn", `[trigger-bus] 评估异常已释放 evaluating 租约（${run.agentId.slice(0, 8)}）：${msg}`);
+      const taskTitle = sanitizeTaskTitle(combinedLabels[PASEO_TASK_TITLE_LABEL]);
       await this.deps.deliveryRouter
         .deliverToOwner({
           dedupeKey: `eval_error:${run.agentId}:${nextEpoch}`,
@@ -604,7 +664,7 @@ export class TriggerBus implements EventIngress {
           sourceId: run.agentId,
           sourceName: "trigger-bus-fallback",
           preferredBotId: run.botId,
-          text: `⚠️ 托管 Worker 完工评估异常（${run.taskRef || run.agentId.slice(0, 8)}）：${msg.slice(0, 240)}（已释放租约并回退状态为 ${fallbackStatus}，请确认）`,
+          text: `⚠️ 托管 Worker 完工评估异常（${formatTaskDisplayLabel(taskTitle, run.taskRef, run.agentId)}）：${msg.slice(0, 240)}（已释放租约并回退状态为 ${fallbackStatus}，请确认）`,
         })
         .catch(() => {});
       return null;
@@ -621,7 +681,7 @@ export class TriggerBus implements EventIngress {
     const existing = this.deps.db.getManagedRun(payload.agent.id);
     const inlineCombined = { ...readStringMap(payload.agent.metadata), ...readStringMap(payload.agent.labels) };
     let combined = inlineCombined;
-    if (!isManagedByPaseoBot(inlineCombined, existing)) {
+    if (!isManagedByPaseoBot(inlineCombined, existing) || !inlineCombined[PASEO_TASK_TITLE_LABEL]) {
       const refreshed = await this.refreshAgentFacts(payload.agent, paseo, { serverId: existing?.serverId });
       combined = { ...refreshed.metadata, ...refreshed.labels };
     }
@@ -641,6 +701,12 @@ export class TriggerBus implements EventIngress {
       });
     }
     const label = payload.request.title || payload.request.name || payload.request.kind || "操作权限";
+    const taskTitle = sanitizeTaskTitle(combined[PASEO_TASK_TITLE_LABEL]);
+    const taskDisplay = formatTaskDisplayLabel(
+      taskTitle,
+      existing?.taskRef ?? combined[PASEO_TASK_REF_LABEL],
+      payload.agent.id,
+    );
     await this.ingest({
       source: "paseo.agent.permission.before",
       dedupeKey: `perm:${payload.agent.id}:${payload.request.id}`,
@@ -649,7 +715,7 @@ export class TriggerBus implements EventIngress {
       agentId: payload.agent.id,
       workspaceId: payload.agent.workspaceId ?? undefined,
       taskRef: existing?.taskRef ?? combined[PASEO_TASK_REF_LABEL],
-      title: `托管 Worker 等待人工审批 · ${existing?.taskRef || payload.agent.id.slice(0, 8)}`,
+      title: `托管 Worker 等待人工审批 · ${taskDisplay}`,
       summary: `请求操作：${label}（Tier-0 已禁止自动注入输入，请前往 Paseo 或 IM 审批）`,
     });
     return true;
@@ -728,6 +794,12 @@ export class TriggerBus implements EventIngress {
         continue;
       }
 
+      const snapAgentObj = snap.agent as unknown as Record<string, unknown>;
+      const snapLabels = {
+        ...readStringMap((snapAgentObj.metadata as Record<string, unknown> | undefined) ?? null),
+        ...readStringMap((snapAgentObj.labels as Record<string, unknown> | undefined) ?? null),
+      };
+
       try {
         const hasPendingPerm = Array.isArray(snap.agent.pendingPermissions) && snap.agent.pendingPermissions.length > 0;
         const facts: ManagedTurnFacts = {
@@ -746,6 +818,7 @@ export class TriggerBus implements EventIngress {
           progressChanged: false,
           expectsCodeChange: run.expectsCodeChange,
           gitDelta,
+          labels: snapLabels,
         };
 
         const decision = classifyManagedTurn(facts, policy);
@@ -764,6 +837,7 @@ export class TriggerBus implements EventIngress {
         const msg = err instanceof Error ? err.message : String(err);
         this.deps.db.updateManagedRunState(run.agentId, { status: "blocked", lastActivityAt: now, now });
         this.deps.log?.("warn", `[trigger-bus] 巡检处理异常已回滚租约（${run.agentId.slice(0, 8)}）：${msg}`);
+        const taskLabel = formatTaskDisplayLabel(snapLabels[PASEO_TASK_TITLE_LABEL], run.taskRef, run.agentId);
         await this.deps.deliveryRouter
           .deliverToOwner({
             dedupeKey: `stall_error:${run.agentId}:${nextEpoch}`,
@@ -771,7 +845,7 @@ export class TriggerBus implements EventIngress {
             sourceId: run.agentId,
             sourceName: "stall-scan-fallback",
             preferredBotId: run.botId,
-            text: `⚠️ 托管 Worker 静默巡检处置异常（${run.taskRef || run.agentId.slice(0, 8)}）：${msg.slice(0, 240)}`,
+            text: `⚠️ 托管 Worker 静默巡检处置异常（${taskLabel}）：${msg.slice(0, 240)}`,
           })
           .catch(() => {});
       }
@@ -800,18 +874,62 @@ export class TriggerBus implements EventIngress {
       return "";
     }
     const client = api ?? (await this.deps.resolveClient(run.serverId).catch(() => null));
-    if (!client?.workspaces || typeof client.workspaces.archive !== "function") return "";
+    const wsRef = typeof client?.workspaces?.ref === "function" ? client.workspaces.ref(run.workspaceId) : null;
+    let wsMeta: Record<string, unknown> | null = null;
+    const cachedSnap = typeof wsRef?.current === "function" ? wsRef.current() : null;
+    if (cachedSnap && typeof cachedSnap.metadata === "object" && cachedSnap.metadata !== null) {
+      wsMeta = cachedSnap.metadata as Record<string, unknown>;
+    } else if (wsRef && typeof wsRef.refresh === "function") {
+      const refreshedSnap = await withTimeoutOrNull(wsRef.refresh(), AGENT_REFRESH_TIMEOUT_MS);
+      if (!refreshedSnap) {
+        this.deps.log?.(
+          "warn",
+          `[trigger-bus] 无法刷新工作区元数据（ws=${run.workspaceId}），按 Fail-Closed 跳过自动归档`,
+        );
+        return " · 未能确认工作区类型（已跳过自动归档，待人工确认）";
+      }
+      if (typeof refreshedSnap.metadata === "object" && refreshedSnap.metadata !== null) {
+        wsMeta = refreshedSnap.metadata as Record<string, unknown>;
+      }
+    }
+    if (wsMeta && wsMeta["paseo-bot.kind"] === "bot-space") {
+      return " · 已跳过自动归档（机器人控制空间，保留共享工作区）";
+    }
+
+    const archiveFn =
+      typeof client?.workspaces?.archive === "function"
+        ? () => client.workspaces.archive(run.workspaceId!, { force: false })
+        : typeof wsRef?.archive === "function"
+          ? () => wsRef.archive({ force: false })
+          : null;
+    if (!archiveFn) return "";
     try {
-      const res = await client.workspaces.archive(run.workspaceId, { force: false });
+      const res = await archiveFn();
       if (res?.archivedAt) {
         return " · 干净工作区已安全归档";
       }
       if (res?.warnings?.length) {
-        return ` · 归档已被安全拦截（${res.warnings[0]?.message ?? "存在未保存状态"}）`;
+        const summary = res.warnings
+          .slice(0, 3)
+          .map((w) => formatArchiveWarning(w))
+          .join("；");
+        const extra = res.warnings.length > 3 ? ` 等 ${res.warnings.length} 项` : "";
+        this.deps.log?.(
+          "warn",
+          `[trigger-bus] 归档被安全拦截（ws=${run.workspaceId}）：${summary}${extra}（严禁强制归档）`,
+        );
+        return ` · 归档已被安全拦截（${summary}${extra}，已保留工作区）`;
+      }
+      if (res?.error) {
+        const errText = String(res.error).trim().slice(0, 120);
+        this.deps.log?.("warn", `[trigger-bus] 自动归档未执行（ws=${run.workspaceId}）：${errText}`);
+        return ` · 自动归档未执行（${errText}，已保留工作区）`;
       }
       return "";
-    } catch {
-      return "";
+    } catch (err) {
+      const errText = (err instanceof Error ? err.message : String(err)).trim().slice(0, 100);
+      this.deps.log?.("warn", `[trigger-bus] 自动归档异常已安全跳过（ws=${run.workspaceId}）：${errText}`);
+      return ` · 自动归档跳过（${errText || "归档服务暂不可用"}，已保留工作区）`;
     }
   }
 
@@ -824,6 +942,10 @@ export class TriggerBus implements EventIngress {
     now: number,
     api?: PaseoApi,
   ): Promise<void> {
+    const taskTitle = sanitizeTaskTitle(facts.labels?.[PASEO_TASK_TITLE_LABEL]);
+    const taskDisplay = formatTaskDisplayLabel(taskTitle, run.taskRef, run.agentId);
+    const workerTitle = formatTaskDisplayLabel(taskTitle, run.taskRef, run.agentId, "Worker ");
+
     if (decision.action === "noop") {
       this.deps.db.updateManagedRunState(run.agentId, {
         status: "running",
@@ -847,7 +969,7 @@ export class TriggerBus implements EventIngress {
         sourceId: run.agentId,
         sourceName: "tier0-blocked",
         preferredBotId: run.botId,
-        text: `⚠️ 托管 Worker 需要人工介入（${run.taskRef || run.agentId.slice(0, 8)}）：\n${decision.reason}`,
+        text: `⚠️ 托管 Worker 需要人工介入（${taskDisplay}）：\n${decision.reason}`,
       });
       return;
     }
@@ -870,7 +992,7 @@ export class TriggerBus implements EventIngress {
           dedupeKey: `done:${run.agentId}:${run.turnEpoch + 1}`,
           agentId: run.agentId,
           taskRef: run.taskRef,
-          title: run.taskRef || `Worker ${run.agentId.slice(0, 8)}`,
+          title: workerTitle,
           summary: `已完成并通过底线校验${filesInfo}${archiveNote}`,
           at: now,
         },
@@ -923,7 +1045,7 @@ export class TriggerBus implements EventIngress {
             dedupeKey: `eval_pass:${run.agentId}:${run.turnEpoch + 1}`,
             agentId: run.agentId,
             taskRef: run.taskRef,
-            title: run.taskRef || `Worker ${run.agentId.slice(0, 8)}`,
+            title: workerTitle,
             summary: `独立只读验收 ${verdict.verdict}：${verdict.summary}${archiveNote}`,
             at: this.now(),
           },
@@ -935,7 +1057,7 @@ export class TriggerBus implements EventIngress {
           .map((f) => `- ${f.file ? `[${f.file}] ` : ""}${f.message}`)
           .join("\n");
         const brief = [
-          formatCompactTriageBrief(facts, decision, 900),
+          buildTriageWakeBrief(facts, decision, taskTitle, 900),
           `[独立只读验收未通过 · blocked] ${verdict.summary}`,
           ...(blockers ? [blockers.slice(0, 450)] : []),
         ].join("\n");
@@ -974,7 +1096,7 @@ export class TriggerBus implements EventIngress {
       lastActivityAt: now,
       now,
     });
-    const brief = formatCompactTriageBrief(facts, decision);
+    const brief = buildTriageWakeBrief(facts, decision, taskTitle);
     try {
       await this.deps.wakeButler({
         botId: run.botId,

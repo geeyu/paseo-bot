@@ -24,6 +24,8 @@ import type { PaseoApi } from "./paseo-types.ts";
 export const DEFAULT_GEMINI_IMAGE_PROVIDER = "antigravity/gemini-helium";
 export const SUBAGENT_ROLE_LABEL = "im/subagent";
 export const SUBAGENT_PARENT_BOT_LABEL = "im/parent-bot";
+export const SUBAGENT_PARENT_AGENT_LABEL = "paseo.parent-agent-id";
+export const IMAGE_WORKSPACE_KIND_META_KEY = "paseo-bot.kind";
 
 const ALLOWED_GEMINI_PROVIDER_RE = /^antigravity\/gemini-[a-z0-9._-]+$/i;
 const RASTER_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]);
@@ -39,6 +41,8 @@ export interface GenerateImageSubagentInput {
   bundleName?: string;
   provider?: string;
   referenceImages?: string[];
+  /** Optional caller/parent Paseo agent ID so downstream plugins recognize this run as a child subagent. */
+  parentAgentId?: string;
   /** Optional non-privileged Paseo mode override (`full-access` is strictly rejected). */
   modeId?: string;
   /** Optional back-link to the Studio session so the gallery page can offer a "继续生图" link. */
@@ -88,6 +92,8 @@ export interface ImageSubagentDeps {
   /** Additional trusted read-only directories (e.g. the bot's own inbound `mediaDir`) from
    * which received user reference images may be copied into `<outputDir>/refs/`. */
   allowedRefDirs?: string[];
+  /** Optional fallback parent Paseo agent ID when not supplied on `input.parentAgentId`. */
+  parentAgentId?: string;
   paseoUrlForAgent?: (agentId: string) => string | undefined;
   onProgress?: (event: ImageSubagentProgress) => void;
   signal?: AbortSignal;
@@ -267,7 +273,17 @@ async function resolveOrCreateIsolatedOutputWorkspace(
           resolve(ws.workspaceDirectory).replace(/\/+$/, "") === normalized
         );
       }) as { id?: string } | undefined;
-      if (existing?.id) return api.workspaces.ref(existing.id);
+      if (existing?.id) {
+        const existingRef = api.workspaces.ref(existing.id);
+        const existingMeta = (existing as { metadata?: Record<string, unknown> | null }).metadata;
+        if (
+          existingMeta?.[IMAGE_WORKSPACE_KIND_META_KEY] !== "image-subagent" &&
+          typeof existingRef.setMetadata === "function"
+        ) {
+          await existingRef.setMetadata({ [IMAGE_WORKSPACE_KIND_META_KEY]: "image-subagent" }).catch(() => {});
+        }
+        return existingRef;
+      }
     } catch {
       // Fall through to idempotent isolated workspace creation.
     }
@@ -276,6 +292,7 @@ async function resolveOrCreateIsolatedOutputWorkspace(
   return api.workspaces.create({
     idempotencyKey: `im-imgwork:${bot.id}:${runId}`,
     title: `${bot.name} · 生图隔离区 · ${slug}`,
+    metadata: { [IMAGE_WORKSPACE_KIND_META_KEY]: "image-subagent" },
     source: { kind: "directory", path: normalized },
   });
 }
@@ -345,7 +362,17 @@ export async function runGeminiImageSubagent(
   const api = await deps.daemon();
   const workspace = await resolveOrCreateIsolatedOutputWorkspace(api, bot, outputDir, runId, slug);
 
-  const agent = await workspace.agents.create({
+  const parentAgentId = input.parentAgentId?.trim() || deps.parentAgentId?.trim() || undefined;
+  const subagentLabels = {
+    [SUBAGENT_ROLE_LABEL]: "image-generator",
+    [SUBAGENT_PARENT_BOT_LABEL]: bot.id,
+    ...(parentAgentId ? { [SUBAGENT_PARENT_AGENT_LABEL]: parentAgentId } : {}),
+  };
+  const subagentMetadata: Record<string, string> = {
+    [SUBAGENT_ROLE_LABEL]: "image-generator",
+    ...(parentAgentId ? { [SUBAGENT_PARENT_AGENT_LABEL]: parentAgentId } : {}),
+  };
+  const createPayload = (includeMetadata: boolean) => ({
     idempotencyKey: `im-imggen-${bot.id}-${runId}`,
     background: !visibleInPaseo,
     config: {
@@ -354,12 +381,22 @@ export async function runGeminiImageSubagent(
       thinkingOptionId: "low",
       systemPrompt: SUBAGENT_SYSTEM_PROMPT,
     },
-    labels: {
-      [SUBAGENT_ROLE_LABEL]: "image-generator",
-      [SUBAGENT_PARENT_BOT_LABEL]: bot.id,
-    },
+    labels: subagentLabels,
+    ...(includeMetadata ? { metadata: subagentMetadata } : {}),
     title: `生图子Agent · ${slug}`,
   });
+  let agent: Awaited<ReturnType<typeof workspace.agents.create>>;
+  try {
+    agent = await workspace.agents.create(createPayload(true));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/unrecognized|unknown.*key|additional.*propert|invalid.*metadata/i.test(msg)) throw err;
+    agent = await workspace.agents.create(createPayload(false));
+  }
+  const setAgentMeta = (agent as unknown as { setMetadata?: (patch: Record<string, string>) => Promise<void> }).setMetadata;
+  if (typeof setAgentMeta === "function") {
+    await setAgentMeta.call(agent, subagentMetadata).catch(() => {});
+  }
 
   const paseoUrl = deps.paseoUrlForAgent?.(agent.id);
   const timeoutMs = Math.max(30_000, Math.min(300_000, input.timeoutMs ?? DEFAULT_TIMEOUT_MS));

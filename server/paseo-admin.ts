@@ -151,8 +151,10 @@ export interface PaseoAdminToolDeps {
   dlp: BotDlpConfig;
   botId?: string;
   dispatchPort?: DispatchPort;
-  /** When true (paseo-project-notes enabled on same host), refuse bare local `im_paseo_agent(action=run)` bypassing Kanban. */
+  /** When true (paseo-project-notes enabled on same host AND session qualifies for pm_dispatch), refuse bare local `im_paseo_agent(action=run)` bypassing Kanban. */
   blockSameHostBareRun?: boolean;
+  /** When true (restricted profile like `ops_triage_readonly` / `standard`), hard-block worker spawning via `im_paseo_agent(action=run)` regardless of `paseo-project-notes`. */
+  blockWorkerSpawn?: boolean;
   runner?: PaseoCliRunner;
   onAudit?: (title: string, summary: string, status?: "ok" | "error" | "info") => void;
 }
@@ -350,6 +352,17 @@ export function buildPaseoAdminTools(deps: PaseoAdminToolDeps): AgentToolDefinit
               break;
             case "run": {
               if (!input.prompt) return { isError: true, text: "action=run 需要提供任务 prompt。" };
+              if (deps.blockWorkerSpawn) {
+                deps.onAudit?.(
+                  "拦截受限档位派发 Worker",
+                  "受限权限档位（ops_triage_readonly / standard）禁止通过 im_paseo_agent(action=run) 启动新 Worker",
+                  "error",
+                );
+                return {
+                  isError: true,
+                  text: "当前机器人权限档位受限（ops_triage_readonly / standard），严禁通过 im_paseo_agent(action=run) 派发或启动新 Worker。",
+                };
+              }
               if (deps.blockSameHostBareRun) {
                 deps.onAudit?.(
                   "拦截绕过看板裸派活",
