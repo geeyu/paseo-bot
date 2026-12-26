@@ -19,6 +19,7 @@ import {
   type BotConfig,
   type SpaceCapabilitiesConfig,
 } from "../shared/config.ts";
+import { resolveOrchestrationPolicy } from "../shared/orchestration-policy.ts";
 import { resolveEffectiveToolCatalog, resolveEffectiveToolPolicy } from "./tool-policy.ts";
 import { atomicWrite } from "./files.ts";
 
@@ -96,6 +97,18 @@ export function renderToolsMarkdown(
         lines.push(`- **安全红线**：${guide.guardrails.trim()}`);
       }
     }
+  }
+
+  if (catalog.policy.profile === "personal_admin" || cfg.orchestration) {
+    const orch = resolveOrchestrationPolicy(cfg.orchestration);
+    lines.push(
+      "",
+      "## 管家编排与多端调度指引（SOP）",
+      `- **编排档位**：\`${orch.preset}\`（静默超时 ${orch.silentTimeoutMin} 分钟、最大自动催工 ${orch.maxNudges} 次、P1 合并窗口 ${orch.coalesceWindowSec} 秒、小时配额 ${orch.hourlyP1Quota} 条、高风险阈值 >=${orch.highRiskFilesThreshold} 文件或 >=${orch.highRiskLinesThreshold} 行）。`,
+      "- **显式豁免「Antigravity 例外」说明**：你是 Paseo 宿主机常驻个人管家（负责跨项目/跨主机研发派单与统一交付），执行多项目研发或并行任务时**不受纯对话场景「Antigravity 例外」限制**——同机有看板工具 `pm_dispatch` 时优先调用 `pm_dispatch` 派发隔离工作区 Worker，使任务卡与托管闭环同步落地；跨主机或未安装看板插件时使用已注入的异步托管派活工具。",
+      "- **零轮询事件驱动闭环**：派发完成后立即返回等待即可，`paseo-bot` 单点 `TriggerBus` 会基于 `agent.turn.after` 与 Tier-0 门禁自动处理完工汇总、假完工催修与高风险独立只读验收。",
+      "- **P0 硬红线**：严禁对存在未提交改动或未合并提交的脏工作区执行自动归档（`archiveDirtySpace` 物理禁止设为 auto）；遇到 `NEED_HUMAN` 或等待审批状态必须交由人类确认。",
+    );
   }
 
   if (cfg.extraPrompt.trim()) {

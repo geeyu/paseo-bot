@@ -270,6 +270,7 @@ export function CreateBotView({
         hitlApproval: true,
       };
     } else if (securityPreset === "personal_admin") {
+      bot.unifiedOwnerSession = true;
       bot.dlp = { enabled: true, redactSecrets: true, redactHostPaths: false, redactPii: true };
       bot.toolPolicy = { ...bot.toolPolicy, profile: "personal_admin", allowPaseoAdmin: true };
     }
@@ -287,12 +288,17 @@ export function CreateBotView({
         return;
       }
 
+      const initialPolicy =
+        securityPreset === "personal_admin"
+          ? { ...emptyPolicy(), directMessages: "operators" as const }
+          : emptyPolicy();
+
       const res = await client.rpc(connectRpc, {
         channel,
         name: trimmedName,
         fields: channel === "internal" || channel === "weixin" ? {} : fields,
         target,
-        policy: emptyPolicy(),
+        policy: initialPolicy,
         bot,
       });
 

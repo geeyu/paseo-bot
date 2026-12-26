@@ -27,6 +27,7 @@ import type {
 } from "../shared/contracts.ts";
 import { CHANNEL_SPECS, SECRET_KEYS } from "../shared/channels.ts";
 import { CHANNEL_IDS, type BotChannelId, type ChannelId, type OutboundCard, type OutboundCardAction } from "../shared/model.ts";
+import { resolveOrchestrationPolicy } from "../shared/orchestration-policy.ts";
 import { imSettings, type ImSettings } from "../shared/settings.ts";
 import { A2aRouter, type A2aAskResult } from "./a2a.ts";
 import { waitForTask } from "./agents.ts";
@@ -49,8 +50,17 @@ import { ConfigSnapshotStore, type SnapshotSummary } from "./config-snapshots.ts
 import { connectLocalDaemon, readDaemonLock, type DaemonConnection } from "./daemon.ts";
 import { DeferredRegistry } from "./deferred.ts";
 import { redactOutboundText } from "./dlp.ts";
+import { ReadOnlyVerificationGate } from "./evaluator.ts";
 import { sleep, WriteChain } from "./files.ts";
 import { HealthMonitor, type HealthSnapshot } from "./health-monitor.ts";
+import {
+  DaemonApiProvider,
+  HostClientResolver,
+  parseTurnOriginFromMessageId,
+  PermissionGateAdapter,
+  SdkDispatchPort,
+  taggedMessageIdentity,
+} from "./host-adapters.ts";
 import {
   SUBAGENT_ROLE_LABEL,
   type GenerateImageSubagentInput,
@@ -88,10 +98,24 @@ import type { AdapterContext, ChannelAdapter, ChannelDefinition, PairingSession 
 import { AgentQueue } from "./queue.ts";
 import { Registry } from "./registry.ts";
 import { SecretStore } from "./secret-store.ts";
-import { A2A_TRACE_LABEL, CONNECTION_LABEL, CONVERSATION_LABEL, migrateBindingTargets, Router, SPACE_LABEL, TARGET_CHAT_LABEL } from "./routing.ts";
+import {
+  A2A_TRACE_LABEL,
+  CONNECTION_LABEL,
+  CONVERSATION_LABEL,
+  migrateBindingTargets,
+  OWNER_MAIN_CONVERSATION_KEY,
+  resolveCanonicalConversationKey,
+  Router,
+  SPACE_LABEL,
+  TARGET_CHAT_LABEL,
+} from "./routing.ts";
 import { Scheduler, type ScheduleExecutionMeta, type ScheduleRunOutcome, type UpsertScheduleInput } from "./scheduler.ts";
+import { readSpaceCapabilitiesSync } from "./space-config.ts";
+import type { OwnerDeliveryMessage, OwnerDeliveryReceipt, OwnerDeliveryRouter, OwnerDeliveryTarget } from "./spi.ts";
 import { StateStore } from "./state-store.ts";
+import { isInternalToolImageMessage, isSilentControlToken, sanitizeAssistantOutput } from "./stream-relay.ts";
 import { buildBotAgentTools, type SendCardToolInput, type SendCardToolResult } from "./tools.ts";
+import { TriggerBus, type HookAgentLike, type HookTurnOutcomeLike } from "./trigger-bus.ts";
 import { WebhookManager, type UpsertWebhookInput } from "./webhooks.ts";
 import { CHANNEL_DEFINITIONS } from "./channels/registry.ts";
 import { mapProjectChoices, mapProviderChoices, mapWorkspaceChoices, readAgentProfiles } from "./choices.ts";
@@ -190,9 +214,9 @@ export function extractChatIdFromConvKey(
  * bridges, Space memory vault, `croner` scheduler, unified outbox, owner alert router,
  * A2A router, pairing attempts, and the RPC surface consumed by the client. */
 export class Manager {
-  readonly registry = new Registry();
-  readonly secrets = new SecretStore();
-  readonly runtimeDb = new RuntimeDb();
+  readonly registry: Registry;
+  readonly secrets: SecretStore;
+  readonly runtimeDb: RuntimeDb;
   readonly outbox: UnifiedOutbox;
   readonly alerts: OwnerAlertRouter;
   readonly scheduler: Scheduler;
@@ -202,8 +226,17 @@ export class Manager {
   readonly webhooks: WebhookManager;
   readonly healthMonitor: HealthMonitor;
   readonly snapshots: ConfigSnapshotStore;
+  readonly hostResolver: HostClientResolver;
+  readonly dispatchPort: SdkDispatchPort;
+  readonly verificationGate: ReadOnlyVerificationGate;
+  readonly permissionGate: PermissionGateAdapter;
+  readonly deliveryRouter: OwnerDeliveryRouter;
+  readonly triggerBus: TriggerBus;
   readonly readyPromise: Promise<void>;
 
+  private readonly daemonApiProvider: DaemonApiProvider;
+  private hasRemoteHostsCache = false;
+  private projectNotesEnabledCache: { value: boolean; checkedAt: number } | null = null;
   private resolveReady!: () => void;
   private readySettled = false;
   private hostNotifier: HostNotifier | null = null;
@@ -249,9 +282,12 @@ export class Manager {
   readonly home: string;
   readonly root: string;
 
-  constructor(home: string = resolvePaseoHome(), root: string = resolveDataRoot()) {
+  constructor(home: string = resolvePaseoHome(), root: string = join(home, "plugin-data", "paseo-bot")) {
     this.home = home;
-    this.root = root;
+    this.root = root || resolveDataRoot();
+    this.registry = new Registry(join(this.root, "connections.json"));
+    this.secrets = new SecretStore(join(this.root, "secrets"));
+    this.runtimeDb = new RuntimeDb(join(this.root, "runtime.sqlite"));
     this.events.setMaxListeners(100);
     this.readyPromise = new Promise<void>((resolveReady) => {
       this.resolveReady = () => {
@@ -263,6 +299,37 @@ export class Manager {
     this.deferred = new DeferredRegistry({
       sweep: (jobId) => this.sweepDeferred(jobId),
       intervalMs: 60_000,
+    });
+    this.daemonApiProvider = new DaemonApiProvider(() => this.daemonLocalFallback());
+    this.hostResolver = new HostClientResolver(() => this.daemon());
+    this.permissionGate = new PermissionGateAdapter(this.runtimeDb);
+    this.dispatchPort = new SdkDispatchPort({
+      hostResolver: this.hostResolver,
+      runtimeDb: this.runtimeDb,
+    });
+    this.verificationGate = new ReadOnlyVerificationGate({
+      resolveClient: (serverId) => this.hostResolver.resolve(serverId),
+      log: (level, message) => console[level === "info" ? "log" : level](message),
+    });
+    this.deliveryRouter = {
+      resolveOwnerTarget: (preferredBotId) => this.resolveFreshestOwnerDeliveryTarget(preferredBotId),
+      deliverToOwner: (message) => this.deliverToOwnerViaRouter(message),
+    };
+    this.triggerBus = new TriggerBus({
+      db: this.runtimeDb,
+      resolvePolicy: (botId) => {
+        const bot = this.registry.get(botId);
+        const spacePath = bot ? this.syncSpacePathFromConfig(bot) : null;
+        const caps = readSpaceCapabilitiesSync(spacePath);
+        return resolveOrchestrationPolicy(caps?.orchestration);
+      },
+      deliveryRouter: this.deliveryRouter,
+      dispatchPort: this.dispatchPort,
+      verificationGate: this.verificationGate,
+      resolveClient: (serverId) => this.hostResolver.resolve(serverId),
+      resolveDefaultButlerBotId: () => this.resolveDefaultButlerBotId(),
+      wakeButler: ({ botId, brief, dedupeKey }) => this.wakeButlerWithBrief(botId, brief, dedupeKey),
+      log: (level, message) => console[level === "info" ? "log" : level](message),
     });
     this.alerts = new OwnerAlertRouter({
       db: this.runtimeDb,
@@ -484,7 +551,7 @@ export class Manager {
       onEvent: (botId, reason) => this.emitChange(reason, botId),
       log: (level, message) => console[level === "info" ? "log" : level](`[paseo-bot a2a] ${message}`),
     });
-    this.snapshots = new ConfigSnapshotStore();
+    this.snapshots = new ConfigSnapshotStore(join(this.root, "snapshots"));
     this.webhooks = new WebhookManager({
       db: this.runtimeDb,
       dispatch: (entry, event) => this.opsService.dispatchWebhook(entry, event),
@@ -540,6 +607,7 @@ export class Manager {
         discardOutbox: (id) => this.discardOutbox(id),
         listAlerts: (opts) => this.listAlerts(opts),
         ackAlert: (id) => this.ackAlert(id),
+        ingestTrigger: (envelope) => this.triggerBus.ingest(envelope),
         subscribeEvents: (listener) => this.subscribeEvents(listener),
         eventSnapshot: (reason, connectionId) => this.eventSnapshot(reason, connectionId),
       },
@@ -724,6 +792,7 @@ export class Manager {
   provideHostApi(api: PaseoApi | undefined | null): void {
     if (!api) return;
     this.hostApi = api;
+    this.daemonApiProvider.provide(api);
     if (this.daemonConnection) {
       const old = this.daemonConnection;
       this.daemonConnection = null;
@@ -747,7 +816,7 @@ export class Manager {
     }
     let pending = this.states.get(connectionId);
     if (!pending) {
-      const store = new StateStore(connectionId);
+      const store = new StateStore(connectionId, join(this.root, "connections", connectionId));
       pending = store
         .load()
         .then(() => {
@@ -761,6 +830,89 @@ export class Manager {
       this.states.set(connectionId, pending);
     }
     return pending;
+  }
+
+  private parseProjectNotesEnabledFromConfig(raw: unknown): boolean | null {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    const root =
+      obj.config && typeof obj.config === "object" && !Array.isArray(obj.config)
+        ? (obj.config as Record<string, unknown>)
+        : obj;
+    if (root.pluginsEnabled === false) return false;
+    const plugins = root.plugins;
+    if (plugins && typeof plugins === "object" && !Array.isArray(plugins)) {
+      const entry = (plugins as Record<string, unknown>)["paseo-project-notes"];
+      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        return (entry as Record<string, unknown>).enabled !== false;
+      }
+      return false;
+    }
+    return null;
+  }
+
+  private isProjectNotesEnabledSync(): boolean {
+    const now = Date.now();
+    if (this.projectNotesEnabledCache && now - this.projectNotesEnabledCache.checkedAt < 15_000) {
+      return this.projectNotesEnabledCache.value;
+    }
+    let value = false;
+    try {
+      const cfgPath = join(this.home || resolvePaseoHome(), "config.json");
+      if (existsSync(cfgPath)) {
+        const parsed = JSON.parse(readFileSync(cfgPath, "utf8")) as unknown;
+        value = this.parseProjectNotesEnabledFromConfig(parsed) === true;
+      }
+    } catch {
+      value = false;
+    }
+    this.projectNotesEnabledCache = { value, checkedAt: now };
+    return value;
+  }
+
+  private async refreshProjectNotesEnabled(): Promise<boolean> {
+    const now = Date.now();
+    try {
+      const api = await this.daemon();
+      const cfgApi = (api as unknown as { config?: { get?: () => Promise<unknown> } }).config;
+      if (typeof cfgApi?.get === "function") {
+        const raw = await cfgApi.get();
+        const parsed = this.parseProjectNotesEnabledFromConfig(raw);
+        if (parsed !== null) {
+          this.projectNotesEnabledCache = { value: parsed, checkedAt: now };
+          return parsed;
+        }
+      }
+    } catch {
+      // Fallback to local config.json probe below.
+    }
+    this.projectNotesEnabledCache = null;
+    return this.isProjectNotesEnabledSync();
+  }
+
+  /** Pick the default enabled personal_admin / unifiedOwnerSession butler bot for external triggers omitting botId. */
+  private resolveDefaultButlerBotId(): string | null {
+    const candidates = this.registry
+      .list()
+      .filter((conn) => {
+        if (!conn.enabled || !conn.target) return false;
+        const cfg = resolveBotConfig(conn.bot);
+        return cfg.unifiedOwnerSession || cfg.toolPolicy.profile === "personal_admin";
+      })
+      .sort((a, b) => {
+        const cfgA = resolveBotConfig(a.bot);
+        const cfgB = resolveBotConfig(b.bot);
+        const scoreA =
+          (cfgA.unifiedOwnerSession ? 0 : 4) +
+          (cfgA.toolPolicy.profile === "personal_admin" ? 0 : 2) +
+          (a.channel === "internal" ? 1 : 0);
+        const scoreB =
+          (cfgB.unifiedOwnerSession ? 0 : 4) +
+          (cfgB.toolPolicy.profile === "personal_admin" ? 0 : 2) +
+          (b.channel === "internal" ? 1 : 0);
+        return scoreA - scoreB;
+      });
+    return candidates[0]?.id ?? null;
   }
 
   private isChannelHealthyForAlert(conn: Connection): boolean {
@@ -1052,6 +1204,14 @@ export class Manager {
     }
     if (!this.controller.signal.aborted) {
       this.healthMonitor.start();
+      this.triggerBus.start();
+      void this.hostResolver
+        .hasRemoteHosts()
+        .then((has) => {
+          this.hasRemoteHostsCache = has;
+        })
+        .catch(() => {});
+      void this.refreshProjectNotesEnabled().catch(() => {});
     }
   }
 
@@ -1069,6 +1229,7 @@ export class Manager {
     // 1. Immediately stop accepting new work & halt timers
     this.controller.abort();
     this.healthMonitor.stop();
+    this.triggerBus.stop();
     this.outbox.stop();
     const schedulerStopPromise = this.scheduler.stop();
     this.webhooks.stop();
@@ -1108,6 +1269,7 @@ export class Manager {
     this.daemonConnection = null;
     this.daemonPromise = null;
     this.hostApi = null;
+    this.daemonApiProvider.clear();
     this.choicesCache.clear();
     this.studioService.clearJobs();
     this.spacePathCache.clear();
@@ -1142,6 +1304,11 @@ export class Manager {
 
   /** Bounded retry with daemon-drift self-healing; prefers host-injected PaseoApi, falls back to local daemon client. */
   async daemon(): Promise<PaseoApi> {
+    if (this.hostApi) return this.hostApi;
+    return this.daemonApiProvider.resolve();
+  }
+
+  private async daemonLocalFallback(): Promise<PaseoApi> {
     if (this.hostApi) return this.hostApi;
     const current = this.daemonConnection;
     if (current) {
@@ -1372,6 +1539,10 @@ export class Manager {
         ? { openImageStudio: (studioInput) => this.openBotImageStudio({ id: bot.id, ...studioInput }) }
         : {}),
       openVikingApiKey: this.getCachedOpenVikingApiKey(bot.id),
+      existingToolNames: existingNames,
+      projectNotesInstalled: this.isProjectNotesEnabledSync(),
+      hasRemoteHosts: this.hasRemoteHostsCache,
+      dispatchPort: this.dispatchPort,
       onMemoryChanged: (botId) => {
         if (spacePath) void this.refreshMemoryCount(botId, spacePath);
         this.emitChange("memory_updated", botId);
@@ -1993,6 +2164,7 @@ export class Manager {
         mediaPublisher: this.callbackServer,
         resolveSpacePath: () => this.syncSpacePathFromConfig(this.registry.get(connection.id) ?? connection),
         readOpenVikingApiKey: () => this.readOpenVikingApiKey(connection.id),
+        runtimeDb: this.runtimeDb,
         openImageStudio: (studioInput) => this.openBotImageStudio({ id: connection.id, ...studioInput }),
       },
       this.getRouter(connection),
@@ -2155,23 +2327,342 @@ export class Manager {
     return true;
   }
 
-  onPermissionRequested(agentId: string, cwd: string, request: { id?: string; kind?: string; name?: string; title?: string }): void {
+  onPermissionRequested(
+    agentId: string,
+    cwd: string,
+    request: { id?: string; kind?: string; name?: string; title?: string },
+    agentMeta?: HookAgentLike,
+    paseo?: PaseoApi,
+  ): void {
     const bot = this.findBotBySpacePath(cwd);
-    if (!bot) return;
-    this.runtimeDb.record({
-      botId: bot.id,
-      kind: "security",
-      title: "Agent 触发权限审批请求",
-      summary: `${request.title || request.name || request.kind || "unknown"} (${request.id ?? "-"})`,
-      status: "info",
-      agentId,
-    });
+    if (bot) {
+      this.runtimeDb.record({
+        botId: bot.id,
+        kind: "security",
+        title: "Agent 触发权限审批请求",
+        summary: `${request.title || request.name || request.kind || "unknown"} (${request.id ?? "-"})`,
+        status: "info",
+        agentId,
+      });
+    }
+    if (request.id) {
+      void this.triggerBus
+        .handleAgentPermissionBefore(
+          {
+            agent: agentMeta ?? { id: agentId, workspaceId: null, cwd },
+            request: {
+              id: request.id,
+              kind: request.kind,
+              name: request.name,
+              title: request.title,
+            },
+          },
+          paseo,
+        )
+        .catch(() => {});
+    }
   }
 
   async onPermissionResolved(agentId: string, requestId: string): Promise<void> {
+    this.permissionGate.claimResolve(agentId, requestId, "paseo-hook");
     for (const entry of this.active.values()) {
       await entry.bridge?.onPermissionResolved(agentId, requestId).catch(() => {});
     }
+  }
+
+  /** Resolve freshest healthy owner IM delivery target (preferring preferredBotId, else freshest active owner DM). */
+  private async resolveFreshestOwnerDeliveryTarget(preferredBotId?: string | null): Promise<OwnerDeliveryTarget | null> {
+    const scoreBot = async (conn: Connection): Promise<OwnerDeliveryTarget | null> => {
+      if (!this.isChannelHealthyForAlert(conn)) return null;
+      const chatId = await this.resolveOwnerDmTarget(conn);
+      if (!chatId) return null;
+      const state = (await this.getOrLoadState(conn.id).catch(() => null))?.get();
+      const lastActiveAt = Object.entries(state?.conversations ?? {})
+        .filter(([k]) => k === OWNER_MAIN_CONVERSATION_KEY || k.startsWith("dm:"))
+        .reduce((max, [, conv]) => Math.max(max, conv.updatedAt), 0);
+      return {
+        botId: conn.id,
+        botName: conn.name,
+        channel: conn.channel,
+        chatId,
+        lastActiveAt,
+      };
+    };
+
+    if (preferredBotId) {
+      const preferred = this.registry.get(preferredBotId);
+      if (preferred) {
+        const direct = await scoreBot(preferred);
+        if (direct) return direct;
+      }
+    }
+
+    const candidates: Array<{ target: OwnerDeliveryTarget; priority: number }> = [];
+    for (const conn of this.registry.list()) {
+      const target = await scoreBot(conn);
+      if (target) {
+        candidates.push({ target, priority: this.alertBotPriority(conn) });
+      }
+    }
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => {
+      const activeDiff = (b.target.lastActiveAt ?? 0) - (a.target.lastActiveAt ?? 0);
+      if (activeDiff !== 0) return activeDiff;
+      return a.priority - b.priority;
+    });
+    return candidates[0]!.target;
+  }
+
+  private async deliverToOwnerViaRouter(message: OwnerDeliveryMessage): Promise<OwnerDeliveryReceipt> {
+    const target = await this.resolveFreshestOwnerDeliveryTarget(message.preferredBotId);
+    if (!target) {
+      return { delivered: false, botId: null, chatId: null, error: "未找到健康的主人 IM 投递通道" };
+    }
+    const conn = this.registry.get(target.botId);
+    if (!conn) {
+      return { delivered: false, botId: null, chatId: null, error: "目标机器人不存在" };
+    }
+    const res = await this.deliverOutboundText(conn, message.explicitChatId ?? target.chatId, message.text, message.card, {
+      source: message.source,
+      sourceId: message.sourceId,
+      sourceName: message.sourceName,
+      dedupeKey: message.dedupeKey,
+    });
+    return {
+      delivered: res.delivered,
+      queued: res.queued,
+      botId: conn.id,
+      chatId: res.chatId,
+      messageId: res.messageId,
+      error: res.error,
+    };
+  }
+
+  /** Queue a compact <=500-token wake brief onto the bot's canonical owner session (`origin="wake"`). */
+  private async wakeButlerWithBrief(botId: string, brief: string, dedupeKey: string): Promise<void> {
+    const conn = this.registry.get(botId);
+    if (!conn || !conn.enabled || !conn.target) {
+      throw new UserFacingError("目标管家机器人不可用。");
+    }
+    const state = await this.getOrLoadState(conn.id);
+    const convKey = resolveCanonicalConversationKey(conn, {
+      kind: "ui",
+      rawConversationKey: "playground:main",
+    });
+    const openVikingApiKey = await this.readOpenVikingApiKey(conn.id).catch(() => undefined);
+    const router = this.getRouter(conn);
+    const prepared = await router.prepare(conn, state, convKey, `${conn.name} 主会话`, {
+      background: false,
+      persistConversation: true,
+      ...(openVikingApiKey ? { openVikingApiKey } : {}),
+    });
+    const api = await this.daemon();
+    const clientMessageId = taggedMessageIdentity("wake", conn.id, dedupeKey);
+    await api.agents.ref(prepared.agentId).send(brief, {
+      messageId: clientMessageId,
+      activeTurnBehavior: "queue",
+    });
+  }
+
+  /** Find the bot owning `agentId` as its canonical owner/main butler session (lazily loads butler state after restart). */
+  private async findButlerBotForAgent(agentId: string): Promise<Connection | null> {
+    const matchesButler = (state: ReturnType<StateStore["get"]> | undefined): boolean => {
+      if (!state) return false;
+      for (const [convKey, conv] of Object.entries(state.conversations)) {
+        if (conv.agentId !== agentId) continue;
+        if (convKey === OWNER_MAIN_CONVERSATION_KEY || convKey === "playground:main") {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const unloadedButlerCandidates: Connection[] = [];
+    for (const conn of this.registry.list()) {
+      const state = this.active.get(conn.id)?.state.get() ?? this.loadedStates.get(conn.id)?.get();
+      if (state) {
+        if (matchesButler(state)) return conn;
+        continue;
+      }
+      if (!conn.enabled) continue;
+      const cfg = resolveBotConfig(conn.bot);
+      if (cfg.unifiedOwnerSession || cfg.toolPolicy.profile === "personal_admin") {
+        unloadedButlerCandidates.push(conn);
+      }
+    }
+
+    for (const conn of unloadedButlerCandidates) {
+      const loaded = await this.getOrLoadState(conn.id).catch(() => null);
+      if (matchesButler(loaded?.get())) {
+        return conn;
+      }
+    }
+    return null;
+  }
+
+  /** Event-driven handler for Paseo `agent.turn.after`:
+   *   1) Immediate deferred-job recovery (replaces blind 60s wait)
+   *   2) Origin-aware anti-echo relay for butler main sessions (`im` silent, `paseo-ui` silent, `wake|schedule|webhook` -> Outbox)
+   *   3) Managed worker Tier-0 evaluation & closure via TriggerBus */
+  async onAgentTurnAfter(
+    payload: { agent: HookAgentLike; turnId: string | null; outcome: HookTurnOutcomeLike },
+    paseo?: PaseoApi,
+  ): Promise<void> {
+    if (paseo) this.provideHostApi(paseo);
+
+    // 1. Trigger immediate recovery for any deferred Bridge job waiting on this agent.
+    for (const jobId of this.deferred.trackedIds()) {
+      for (const entry of this.active.values()) {
+        const job = entry.state.job(jobId);
+        if (job && job.agentId === payload.agent.id && job.delivery !== "done" && job.failure === null) {
+          void this.deferred.triggerNow(jobId).catch(() => {});
+        }
+      }
+    }
+
+    // 2. Origin-aware anti-echo delivery for butler main sessions.
+    const butlerBot = await this.findButlerBotForAgent(payload.agent.id);
+    if (butlerBot && payload.outcome.kind === "completed" && payload.turnId) {
+      await this.relayButlerTurnIfNeeded(butlerBot, payload.agent.id, payload.turnId, paseo).catch((err) => {
+        console.warn(`[paseo-bot turn-relay] 中继异常：${err instanceof Error ? err.message : String(err)}`);
+      });
+    }
+
+    // 3. Managed worker orchestration via single-point TriggerBus.
+    await this.triggerBus.handleAgentTurnAfter(payload, paseo).catch((err) => {
+      console.warn(`[paseo-bot trigger-bus] 处理 agent.turn.after 异常：${err instanceof Error ? err.message : String(err)}`);
+    });
+  }
+
+  private async relayButlerTurnIfNeeded(
+    bot: Connection,
+    agentId: string,
+    turnId: string,
+    paseo?: PaseoApi,
+  ): Promise<void> {
+    const existingRelay = this.runtimeDb.getTurnRelay(agentId, turnId);
+    if (existingRelay?.status === "delivered") return;
+
+    const api = paseo ?? (await this.daemon().catch(() => null));
+    if (!api) return;
+    // Fetch a 30-entry window so a fast Turn 2 cannot evict Turn 1 before relay reads it.
+    const timeline = await api.agents
+      .ref(agentId)
+      .timeline.refetch({ direction: "tail", limit: 30, wholeTurns: true })
+      .catch(() => null);
+    if (!timeline?.entries?.length) return;
+
+    const hasAnyTurnId = timeline.entries.some((raw) => {
+      const entry = raw as { turnId?: string | null; item?: { turnId?: string | null } };
+      return Boolean(entry.turnId ?? entry.item?.turnId);
+    });
+    const turnEntries = hasAnyTurnId
+      ? timeline.entries.filter((raw) => {
+          const entry = raw as { turnId?: string | null; item?: { turnId?: string | null } };
+          const entryTurnId = entry.turnId ?? entry.item?.turnId ?? null;
+          return entryTurnId === turnId;
+        })
+      : timeline.entries;
+    if (!turnEntries.length) return;
+
+    let userMessageId: string | null = existingRelay?.clientMessageId ?? null;
+    const assistantParts: string[] = [];
+    let maxSeq = 0;
+
+    for (const raw of turnEntries) {
+      const entry = raw as {
+        seqEnd?: number;
+        item?: { type?: string; text?: string; messageId?: string; clientMessageId?: string };
+      };
+      if (typeof entry.seqEnd === "number" && entry.seqEnd > maxSeq) maxSeq = entry.seqEnd;
+      const item = entry.item;
+      if (!item) continue;
+      if (item.type === "user_message") {
+        userMessageId = item.messageId || item.clientMessageId || userMessageId;
+      } else if (item.type === "assistant_message" && typeof item.text === "string" && item.text.trim()) {
+        if (isInternalToolImageMessage(item.messageId, item.text)) continue;
+        assistantParts.push(item.text.trim());
+      }
+    }
+
+    const origin =
+      existingRelay?.origin === "im" ||
+      existingRelay?.origin === "paseo-ui" ||
+      existingRelay?.origin === "wake" ||
+      existingRelay?.origin === "schedule" ||
+      existingRelay?.origin === "webhook"
+        ? existingRelay.origin
+        : parseTurnOriginFromMessageId(userMessageId);
+
+    // Anti-echo rules:
+    //   - `im`: already streamed/replied by Bridge on the source channel -> never echo back
+    //   - `paseo-ui`: owner chatted directly in Paseo UI -> stay silent on IM by default
+    //   - `wake` | `schedule` | `webhook`: proactively deliver via DLP + UnifiedOutbox + OwnerDeliveryRouter
+    if (origin === "im" || origin === "paseo-ui") {
+      this.runtimeDb.upsertTurnRelay({
+        agentId,
+        turnId,
+        origin,
+        clientMessageId: userMessageId,
+        lastSeq: maxSeq,
+        status: "suppressed",
+      });
+      return;
+    }
+
+    const rawText = assistantParts.join("\n\n").trim();
+    if (!rawText || isSilentControlToken(rawText)) {
+      this.runtimeDb.upsertTurnRelay({
+        agentId,
+        turnId,
+        origin,
+        clientMessageId: userMessageId,
+        lastSeq: maxSeq,
+        status: "silent_token",
+      });
+      return;
+    }
+
+    const cleaned = sanitizeAssistantOutput(rawText);
+    if (!cleaned) {
+      this.runtimeDb.upsertTurnRelay({
+        agentId,
+        turnId,
+        origin,
+        clientMessageId: userMessageId,
+        lastSeq: maxSeq,
+        status: "silent_token",
+      });
+      return;
+    }
+
+    // Deliver FIRST (idempotency guarded by UnifiedOutbox `dedupeKey = "turn:<agentId>:<turnId>"`);
+    // only mark `delivered` after delivery succeeds or is durably queued, leaving failures retryable.
+    const receipt = await this.deliveryRouter.deliverToOwner({
+      dedupeKey: `turn:${agentId}:${turnId}`,
+      source: "turn_relay",
+      sourceId: turnId,
+      sourceName: `${bot.name} (${origin})`,
+      preferredBotId: bot.id,
+      text: cleaned,
+    });
+
+    this.runtimeDb.upsertTurnRelay({
+      agentId,
+      turnId,
+      origin,
+      clientMessageId: userMessageId,
+      lastSeq: maxSeq,
+      status: receipt.delivered || receipt.queued ? "delivered" : "failed",
+    });
+  }
+
+  onAgentCloseAfter(payload: { agent: HookAgentLike }): void {
+    this.triggerBus.handleAgentCloseAfter(payload);
+  }
+
+  onAgentArchiveAfter(payload: { agent: HookAgentLike }): void {
+    this.triggerBus.handleAgentArchiveAfter(payload);
   }
 
   // ---------------------------------------------------------------------------
@@ -2275,6 +2766,7 @@ export class Manager {
       background?: boolean;
       persistConversation?: boolean;
       extraLabels?: Record<string, string>;
+      origin?: "wake" | "schedule" | "webhook";
       signal?: AbortSignal;
       timeoutMs?: number;
       archiveAfterRun?: boolean;
@@ -2303,7 +2795,13 @@ export class Manager {
         const api = await this.daemon();
         const agent = api.agents.ref(prepared.agentId);
         try {
-          await agent.send(options.prompt, { activeTurnBehavior: "steer" });
+          const messageId = options.origin
+            ? taggedMessageIdentity(options.origin, connection.id, `${options.conversationKey}:${Date.now()}`)
+            : undefined;
+          await agent.send(options.prompt, {
+            ...(messageId ? { messageId } : {}),
+            activeTurnBehavior: "queue",
+          });
           const result = await waitForTask(
             agent,
             combinedSignal,
@@ -2342,6 +2840,7 @@ export class Manager {
       background?: boolean;
       persistConversation?: boolean;
       extraLabels?: Record<string, string>;
+      origin?: "wake" | "schedule" | "webhook";
       signal?: AbortSignal;
       timeoutMs?: number;
       archiveAfterRun?: boolean;
@@ -2798,6 +3297,7 @@ export class Manager {
           title: `心跳 · ${entry.name}`,
           background: true,
           persistConversation: false,
+          origin: "schedule",
           timeoutMs: 120_000,
           archiveAfterRun: true,
           ...(targetChatId ? { extraLabels: { [TARGET_CHAT_LABEL]: targetChatId } } : {}),
@@ -2866,6 +3366,7 @@ export class Manager {
         title: `定时 · ${entry.name}`,
         background: true,
         persistConversation: false,
+        origin: "schedule",
         timeoutMs: 300_000,
         archiveAfterRun: true,
         ...(targetChatId ? { extraLabels: { [TARGET_CHAT_LABEL]: targetChatId } } : {}),
@@ -3044,7 +3545,10 @@ export class Manager {
     }
     const startedAt = Date.now();
     const state = await this.getOrLoadState(connection.id);
-    const convKey = "playground:main";
+    const convKey = resolveCanonicalConversationKey(connection, {
+      kind: "ui",
+      rawConversationKey: "playground:main",
+    });
     if (input.reset) {
       await state.mutate((draft) => {
         delete draft.conversations[convKey];
@@ -3062,7 +3566,7 @@ export class Manager {
       async () => {
         const api = await this.daemon();
         const agent = api.agents.ref(prepared.agentId);
-        await agent.send(input.message, { activeTurnBehavior: "steer" });
+        await agent.send(input.message, { activeTurnBehavior: "queue" });
         return waitForTask(agent, this.controller.signal);
       },
       this.controller.signal,
@@ -3120,7 +3624,10 @@ export class Manager {
       throw new UserFacingError(`机器人「${connection.name}」尚未关联 Space 与模型，请先选择 Space 和模型。`);
     }
     const state = await this.getOrLoadState(connection.id);
-    const convKey = "playground:main";
+    const convKey = resolveCanonicalConversationKey(connection, {
+      kind: "ui",
+      rawConversationKey: "playground:main",
+    });
     const openVikingApiKey = await this.readOpenVikingApiKey(connection.id).catch(() => undefined);
     const router = this.getRouter(connection);
     const prepared = await router.prepare(connection, state, convKey, `${connection.name} 对话`, {

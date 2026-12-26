@@ -13,6 +13,7 @@ import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/serv
 import { z } from "zod";
 import type { BotDlpConfig } from "../shared/config.ts";
 import { redactOutboundText } from "./dlp.ts";
+import type { DispatchPort } from "./spi.ts";
 
 const execFileAsync = promisify(execFile);
 const PASEO_CLI_TIMEOUT_MS = 45_000;
@@ -148,6 +149,10 @@ export async function runPaseoPluginControl(
 
 export interface PaseoAdminToolDeps {
   dlp: BotDlpConfig;
+  botId?: string;
+  dispatchPort?: DispatchPort;
+  /** When true (paseo-project-notes enabled on same host), refuse bare local `im_paseo_agent(action=run)` bypassing Kanban. */
+  blockSameHostBareRun?: boolean;
   runner?: PaseoCliRunner;
   onAudit?: (title: string, summary: string, status?: "ok" | "error" | "info") => void;
 }
@@ -343,14 +348,47 @@ export function buildPaseoAdminTools(deps: PaseoAdminToolDeps): AgentToolDefinit
               if (input.behavior) args.push("--behavior", input.behavior);
               args.push(input.prompt);
               break;
-            case "run":
+            case "run": {
               if (!input.prompt) return { isError: true, text: "action=run 需要提供任务 prompt。" };
-              args = ["run", "--json"];
+              if (deps.blockSameHostBareRun) {
+                deps.onAudit?.(
+                  "拦截绕过看板裸派活",
+                  "宿主机已启用 paseo-project-notes，拒绝 im_paseo_agent(action=run)",
+                  "error",
+                );
+                return {
+                  isError: true,
+                  text: "当前宿主机已启用 paseo-project-notes 看板插件，禁止绕过看板直接通过 im_paseo_agent(action=run) 裸派发本机 Worker；请改用 pm_dispatch 创建任务卡并派发隔离工作区（跨主机派发请使用 im_dispatch_worker 并显式指定远端 serverId）。",
+                };
+              }
+              // Prefer non-blocking SDK DispatchPort when available (eliminates 45s CLI wait timeout).
+              if (deps.dispatchPort && deps.botId) {
+                const receipt = await deps.dispatchPort.dispatchWorker({
+                  botId: deps.botId,
+                  prompt: input.prompt,
+                  ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
+                  ...(input.provider ? { provider: input.provider } : {}),
+                  ...(input.mode ? { modeId: input.mode } : {}),
+                });
+                deps.onAudit?.(
+                  "Paseo Agent 异步派发",
+                  `run(sdk) agent=${receipt.agentId.slice(0, 8)} ws=${receipt.workspaceId ?? "-"}`,
+                  "ok",
+                );
+                return {
+                  text: await sanitize(
+                    `已异步拉起托管研发 Agent（agentId=${receipt.agentId}, workspaceId=${receipt.workspaceId ?? "-"}），TriggerBus 将自动跟踪闭环。`,
+                  ),
+                  structuredContent: receipt,
+                };
+              }
+              args = ["run", "--no-wait", "--json"];
               if (input.provider) args.push("--provider", input.provider);
               if (input.mode) args.push("--mode", input.mode);
               if (input.workspaceId) args.push("--workspace", input.workspaceId);
               args.push(input.prompt);
               break;
+            }
           }
           const res = await runner(args);
           deps.onAudit?.("Paseo Agent 调度", `${input.action} ${input.agentId || input.workspaceId || ""}`.trim(), "ok");

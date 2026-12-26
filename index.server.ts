@@ -59,6 +59,7 @@ import {
 } from "./shared/contracts.ts";
 import { Manager } from "./server/manager.ts";
 import { dataRoot, paseoHome } from "./server/paths.ts";
+import { applyWorktreeInclude } from "./server/worktree-include.ts";
 
 // 双栈域名在部分宿主机 IPv6 路由黑洞时（AAAA 可解析但 SYN 无响应，
 // node 连接竞速 ~400ms 内以 ETIMEDOUT 失败且不回退 v4）会导致渠道出站超时。
@@ -217,17 +218,84 @@ export default function contribute(server: PluginServerContext) {
 
   const removePermissionBeforeHook = server.addHook("agent.permission.before", async ({ agent, request }, ctx) => {
     manager.provideHostApi(ctx?.paseo as never);
-    manager.onPermissionRequested(agent.id, agent.cwd, {
-      id: request.id,
-      kind: request.kind,
-      name: request.name,
-      title: request.title,
-    });
+    manager.onPermissionRequested(
+      agent.id,
+      agent.cwd,
+      {
+        id: request.id,
+        kind: request.kind,
+        name: request.name,
+        title: request.title,
+      },
+      {
+        id: agent.id,
+        workspaceId: agent.workspaceId,
+        cwd: agent.cwd,
+        title: agent.title,
+        metadata: agent.metadata,
+      },
+      ctx?.paseo as never,
+    );
   });
 
   const removePermissionHook = server.addHook("agent.permission.after", async ({ agent, requestId }, ctx) => {
     manager.provideHostApi(ctx?.paseo as never);
     await manager.onPermissionResolved(agent.id, requestId).catch(() => {});
+  });
+
+  const removeTurnAfterHook = server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, ctx) => {
+    manager.provideHostApi(ctx?.paseo as never);
+    await manager.readyPromise;
+    await manager
+      .onAgentTurnAfter(
+        {
+          agent: {
+            id: agent.id,
+            workspaceId: agent.workspaceId,
+            cwd: agent.cwd,
+            title: agent.title,
+            metadata: agent.metadata,
+          },
+          turnId,
+          outcome,
+        },
+        ctx?.paseo as never,
+      )
+      .catch(() => {});
+  });
+
+  const removeCloseAfterHook = server.addHook("agent.close.after", async ({ agent }, ctx) => {
+    manager.provideHostApi(ctx?.paseo as never);
+    manager.onAgentCloseAfter({
+      agent: {
+        id: agent.id,
+        workspaceId: agent.workspaceId,
+        cwd: agent.cwd,
+        title: agent.title,
+        metadata: agent.metadata,
+      },
+    });
+  });
+
+  const removeArchiveAfterHook = server.addHook("agent.archive.after", async ({ agent }, ctx) => {
+    manager.provideHostApi(ctx?.paseo as never);
+    manager.onAgentArchiveAfter({
+      agent: {
+        id: agent.id,
+        workspaceId: agent.workspaceId,
+        cwd: agent.cwd,
+        title: agent.title,
+        metadata: agent.metadata,
+      },
+    });
+  });
+
+  const removeWorktreeAfterHook = server.addHook("worktree.create.after", async ({ worktree }) => {
+    await applyWorktreeInclude(worktree, {
+      log: (level, message) => console[level === "info" ? "log" : level](`[paseo-bot] ${message}`),
+    }).catch((err) => {
+      console.warn(`[paseo-bot worktreeinclude] 复制异常：${err instanceof Error ? err.message : String(err)}`);
+    });
   });
 
   manager.start();
@@ -236,6 +304,10 @@ export default function contribute(server: PluginServerContext) {
     removeOpenHook();
     removePermissionBeforeHook();
     removePermissionHook();
+    removeTurnAfterHook();
+    removeCloseAfterHook();
+    removeArchiveAfterHook();
+    removeWorktreeAfterHook();
     return manager.stop();
   };
 }

@@ -119,7 +119,7 @@ export interface RawEntityRow {
   updatedAt: string;
 }
 
-export type OutboundSource = "schedule" | "webhook" | "card" | "deferred" | "studio";
+export type OutboundSource = "schedule" | "webhook" | "card" | "deferred" | "studio" | "turn_relay" | "trigger";
 export type OutboundStatus =
   | "pending"
   | "retry"
@@ -320,7 +320,62 @@ export interface ListInteractionTokensOptions {
   limit?: number;
 }
 
-const SCHEMA_VERSION = 2;
+export interface TurnRelayRecord {
+  agentId: string;
+  turnId: string;
+  origin: string;
+  clientMessageId: string | null;
+  lastSeq: number;
+  status: string;
+  updatedAt: number;
+}
+
+export interface PendingPermissionRecord {
+  id: string;
+  agentId: string;
+  requestId: string;
+  code: string;
+  botId: string;
+  chatId: string;
+  conversationKey: string;
+  operationLabel: string;
+  riskLevel: "low" | "medium" | "high";
+  status: "pending" | "resolving" | "resolved" | "expired";
+  resolvedBy: string | null;
+  createdAt: number;
+  expiresAt: number;
+  updatedAt: number;
+}
+
+export interface ManagedRunRecord {
+  agentId: string;
+  workspaceId: string | null;
+  botId: string;
+  taskRef: string | null;
+  serverId: string | null;
+  expectsCodeChange: boolean;
+  turnEpoch: number;
+  progressFp: string | null;
+  errorFp: string | null;
+  nudgeCount: number;
+  stallCount: number;
+  lastNudgeAt: number | null;
+  lastActivityAt: number;
+  status: "running" | "evaluating" | "idle" | "blocked" | "done" | "failed" | "archived" | "closed";
+  updatedAt: number;
+}
+
+export interface TriggerEventRecord {
+  id: string;
+  source: string;
+  dedupeKey: string;
+  severity: string;
+  payloadJson: string;
+  handledAction: string;
+  createdAt: number;
+}
+
+const SCHEMA_VERSION = 3;
 const MAX_EVENTS_PER_BOT = 200;
 const MAX_A2A_LOGS = 500;
 const MAX_RUNS_PER_SCHEDULE = 50;
@@ -402,6 +457,128 @@ interface ScheduleRunRow {
   finished_at?: string | null;
   error_class?: string | null;
   agent_id?: string | null;
+}
+
+interface TurnRelayRow {
+  agent_id: string;
+  turn_id: string;
+  origin: string;
+  client_message_id: string | null;
+  last_seq: number;
+  status: string;
+  updated_at: number;
+}
+
+interface PendingPermissionRow {
+  id: string;
+  agent_id: string;
+  request_id: string;
+  code: string;
+  bot_id: string;
+  chat_id: string;
+  conversation_key: string;
+  operation_label: string;
+  risk_level: string;
+  status: string;
+  resolved_by: string | null;
+  created_at: number;
+  expires_at: number;
+  updated_at: number;
+}
+
+interface ManagedRunRow {
+  agent_id: string;
+  workspace_id: string | null;
+  bot_id: string;
+  task_ref: string | null;
+  server_id: string | null;
+  expects_code_change: number;
+  turn_epoch: number;
+  progress_fp: string | null;
+  error_fp: string | null;
+  nudge_count: number;
+  stall_count: number;
+  last_nudge_at: number | null;
+  last_activity_at: number;
+  status: string;
+  updated_at: number;
+}
+
+interface TriggerEventRow {
+  id: string;
+  source: string;
+  dedupe_key: string;
+  severity: string;
+  payload_json: string;
+  handled_action: string;
+  created_at: number;
+}
+
+function mapTurnRelayRow(row: TurnRelayRow): TurnRelayRecord {
+  return {
+    agentId: row.agent_id,
+    turnId: row.turn_id,
+    origin: row.origin,
+    clientMessageId: row.client_message_id,
+    lastSeq: Number(row.last_seq),
+    status: row.status,
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+function mapPendingPermissionRow(row: PendingPermissionRow): PendingPermissionRecord {
+  return {
+    id: row.id,
+    agentId: row.agent_id,
+    requestId: row.request_id,
+    code: row.code,
+    botId: row.bot_id,
+    chatId: row.chat_id,
+    conversationKey: row.conversation_key,
+    operationLabel: row.operation_label,
+    riskLevel: (row.risk_level === "high" || row.risk_level === "low" ? row.risk_level : "medium"),
+    status: (
+      row.status === "resolving" || row.status === "resolved" || row.status === "expired"
+        ? row.status
+        : "pending"
+    ),
+    resolvedBy: row.resolved_by,
+    createdAt: Number(row.created_at),
+    expiresAt: Number(row.expires_at),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+function mapManagedRunRow(row: ManagedRunRow): ManagedRunRecord {
+  return {
+    agentId: row.agent_id,
+    workspaceId: row.workspace_id,
+    botId: row.bot_id,
+    taskRef: row.task_ref,
+    serverId: row.server_id,
+    expectsCodeChange: row.expects_code_change === 1,
+    turnEpoch: Number(row.turn_epoch),
+    progressFp: row.progress_fp,
+    errorFp: row.error_fp,
+    nudgeCount: Number(row.nudge_count),
+    stallCount: Number(row.stall_count),
+    lastNudgeAt: row.last_nudge_at === null ? null : Number(row.last_nudge_at),
+    lastActivityAt: Number(row.last_activity_at),
+    status: row.status as ManagedRunRecord["status"],
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+function mapTriggerEventRow(row: TriggerEventRow): TriggerEventRecord {
+  return {
+    id: row.id,
+    source: row.source,
+    dedupeKey: row.dedupe_key,
+    severity: row.severity,
+    payloadJson: row.payload_json,
+    handledAction: row.handled_action,
+    createdAt: Number(row.created_at),
+  };
 }
 
 function isUniqueConstraintError(error: unknown): boolean {
@@ -767,6 +944,86 @@ export class RuntimeDb {
             ON interaction_tokens (group_id);
           CREATE INDEX IF NOT EXISTS idx_tokens_expires
             ON interaction_tokens (expires_at);
+
+          PRAGMA user_version = 2;
+        `);
+      });
+      version = 2;
+    }
+
+    if (version < 3) {
+      this.inTransaction(db, () => {
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS turn_relay (
+            agent_id TEXT NOT NULL,
+            turn_id TEXT NOT NULL,
+            origin TEXT NOT NULL,
+            client_message_id TEXT,
+            last_seq INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'active',
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (agent_id, turn_id)
+          );
+          CREATE INDEX IF NOT EXISTS idx_turn_relay_updated
+            ON turn_relay (updated_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_turn_relay_client_msg
+            ON turn_relay (agent_id, client_message_id);
+
+          CREATE TABLE IF NOT EXISTS pending_permissions (
+            id TEXT PRIMARY KEY,
+            agent_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            code TEXT NOT NULL,
+            bot_id TEXT NOT NULL,
+            chat_id TEXT NOT NULL,
+            conversation_key TEXT NOT NULL,
+            operation_label TEXT NOT NULL,
+            risk_level TEXT NOT NULL DEFAULT 'medium',
+            status TEXT NOT NULL DEFAULT 'pending',
+            resolved_by TEXT,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE (agent_id, request_id)
+          );
+          CREATE INDEX IF NOT EXISTS idx_pending_perm_code
+            ON pending_permissions (code, status);
+          CREATE INDEX IF NOT EXISTS idx_pending_perm_agent
+            ON pending_permissions (agent_id, status);
+
+          CREATE TABLE IF NOT EXISTS managed_runs (
+            agent_id TEXT PRIMARY KEY,
+            workspace_id TEXT,
+            bot_id TEXT NOT NULL,
+            task_ref TEXT,
+            server_id TEXT,
+            expects_code_change INTEGER NOT NULL DEFAULT 1,
+            turn_epoch INTEGER NOT NULL DEFAULT 0,
+            progress_fp TEXT,
+            error_fp TEXT,
+            nudge_count INTEGER NOT NULL DEFAULT 0,
+            stall_count INTEGER NOT NULL DEFAULT 0,
+            last_nudge_at INTEGER,
+            last_activity_at INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'running',
+            updated_at INTEGER NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_managed_runs_bot_status
+            ON managed_runs (bot_id, status);
+          CREATE INDEX IF NOT EXISTS idx_managed_runs_activity
+            ON managed_runs (status, last_activity_at);
+
+          CREATE TABLE IF NOT EXISTS trigger_events (
+            id TEXT PRIMARY KEY,
+            source TEXT NOT NULL,
+            dedupe_key TEXT NOT NULL UNIQUE,
+            severity TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            handled_action TEXT NOT NULL DEFAULT 'received',
+            created_at INTEGER NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_trigger_events_created
+            ON trigger_events (created_at DESC);
 
           PRAGMA user_version = ${SCHEMA_VERSION};
         `);
@@ -2238,6 +2495,533 @@ export class RuntimeDb {
     return Number(res.changes);
   }
 
+  // ── Turn Relay State (Unified Session Anti-Echo & Dedupe) ──────────────────
+
+  upsertTurnRelay(input: {
+    agentId: string;
+    turnId: string;
+    origin: string;
+    clientMessageId?: string | null;
+    lastSeq?: number;
+    status?: string;
+    now?: number;
+  }): TurnRelayRecord {
+    const now = input.now ?? Date.now();
+    const record: TurnRelayRecord = {
+      agentId: input.agentId,
+      turnId: input.turnId,
+      origin: input.origin,
+      clientMessageId: input.clientMessageId ?? null,
+      lastSeq: input.lastSeq ?? 0,
+      status: input.status ?? "active",
+      updatedAt: now,
+    };
+    if (this.closed) return record;
+    const db = this.open();
+    db.prepare(
+      `INSERT INTO turn_relay (agent_id, turn_id, origin, client_message_id, last_seq, status, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(agent_id, turn_id) DO UPDATE SET
+         origin = excluded.origin,
+         client_message_id = COALESCE(excluded.client_message_id, turn_relay.client_message_id),
+         last_seq = MAX(turn_relay.last_seq, excluded.last_seq),
+         status = excluded.status,
+         updated_at = excluded.updated_at`,
+    ).run(
+      record.agentId,
+      record.turnId,
+      record.origin,
+      record.clientMessageId,
+      record.lastSeq,
+      record.status,
+      record.updatedAt,
+    );
+    return this.getTurnRelay(record.agentId, record.turnId) ?? record;
+  }
+
+  getTurnRelay(agentId: string, turnId: string): TurnRelayRecord | null {
+    if (this.closed || !agentId || !turnId) return null;
+    const db = this.open();
+    const row = db
+      .prepare("SELECT * FROM turn_relay WHERE agent_id = ? AND turn_id = ?")
+      .get(agentId, turnId) as TurnRelayRow | undefined;
+    return row ? mapTurnRelayRow(row) : null;
+  }
+
+  findTurnRelayByClientMessageId(agentId: string, clientMessageId: string): TurnRelayRecord | null {
+    if (this.closed || !agentId || !clientMessageId) return null;
+    const db = this.open();
+    const row = db
+      .prepare("SELECT * FROM turn_relay WHERE agent_id = ? AND client_message_id = ? ORDER BY updated_at DESC LIMIT 1")
+      .get(agentId, clientMessageId) as TurnRelayRow | undefined;
+    return row ? mapTurnRelayRow(row) : null;
+  }
+
+  markTurnRelayDelivered(agentId: string, turnId: string, lastSeq = 0, now = Date.now()): boolean {
+    if (this.closed || !agentId || !turnId) return false;
+    const db = this.open();
+    const res = db
+      .prepare(
+        `UPDATE turn_relay
+         SET status = 'delivered', last_seq = MAX(last_seq, ?), updated_at = ?
+         WHERE agent_id = ? AND turn_id = ? AND status != 'delivered'`,
+      )
+      .run(lastSeq, now, agentId, turnId);
+    return Number(res.changes) > 0;
+  }
+
+  // ── Global HITL Pending Permissions (Cross-Channel / UI Atomic Claim) ──────
+
+  upsertPendingPermission(input: {
+    agentId: string;
+    requestId: string;
+    code: string;
+    botId: string;
+    chatId: string;
+    conversationKey: string;
+    operationLabel: string;
+    riskLevel?: "low" | "medium" | "high";
+    createdAt?: number;
+    expiresAt: number;
+  }): PendingPermissionRecord {
+    const now = input.createdAt ?? Date.now();
+    const record: PendingPermissionRecord = {
+      id: randomUUID(),
+      agentId: input.agentId,
+      requestId: input.requestId,
+      code: input.code.trim().toUpperCase(),
+      botId: input.botId,
+      chatId: input.chatId,
+      conversationKey: input.conversationKey,
+      operationLabel: input.operationLabel.slice(0, 200),
+      riskLevel: input.riskLevel ?? "medium",
+      status: "pending",
+      resolvedBy: null,
+      createdAt: now,
+      expiresAt: input.expiresAt,
+      updatedAt: now,
+    };
+    if (this.closed) return record;
+    const db = this.open();
+    return this.inTransaction(db, () => {
+      db.prepare("UPDATE pending_permissions SET status = 'expired', updated_at = ? WHERE status = 'pending' AND expires_at <= ?").run(
+        now,
+        now,
+      );
+      db.prepare(
+        `INSERT INTO pending_permissions
+         (id, agent_id, request_id, code, bot_id, chat_id, conversation_key, operation_label, risk_level, status, resolved_by, created_at, expires_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?, ?)
+         ON CONFLICT(agent_id, request_id) DO UPDATE SET
+           code = excluded.code,
+           bot_id = excluded.bot_id,
+           chat_id = excluded.chat_id,
+           conversation_key = excluded.conversation_key,
+           operation_label = excluded.operation_label,
+           risk_level = excluded.risk_level,
+           expires_at = excluded.expires_at,
+           updated_at = excluded.updated_at`,
+      ).run(
+        record.id,
+        record.agentId,
+        record.requestId,
+        record.code,
+        record.botId,
+        record.chatId,
+        record.conversationKey,
+        record.operationLabel,
+        record.riskLevel,
+        record.createdAt,
+        record.expiresAt,
+        record.updatedAt,
+      );
+      const saved = db
+        .prepare("SELECT * FROM pending_permissions WHERE agent_id = ? AND request_id = ?")
+        .get(record.agentId, record.requestId) as unknown as PendingPermissionRow;
+      return mapPendingPermissionRow(saved);
+    });
+  }
+
+  getPendingPermissionByCode(code: string, botId?: string): PendingPermissionRecord | null {
+    if (this.closed || !code.trim()) return null;
+    const db = this.open();
+    const normalized = code.trim().toUpperCase();
+    const row = (
+      botId
+        ? db
+            .prepare(
+              `SELECT * FROM pending_permissions
+               WHERE code = ? AND bot_id = ? AND status = 'pending'
+               ORDER BY created_at DESC LIMIT 1`,
+            )
+            .get(normalized, botId)
+        : db
+            .prepare(
+              `SELECT * FROM pending_permissions
+               WHERE code = ? AND status = 'pending'
+               ORDER BY created_at DESC LIMIT 1`,
+            )
+            .get(normalized)
+    ) as PendingPermissionRow | undefined;
+    return row ? mapPendingPermissionRow(row) : null;
+  }
+
+  getPendingPermissionByRequest(agentId: string, requestId: string): PendingPermissionRecord | null {
+    if (this.closed || !agentId || !requestId) return null;
+    const db = this.open();
+    const row = db
+      .prepare("SELECT * FROM pending_permissions WHERE agent_id = ? AND request_id = ?")
+      .get(agentId, requestId) as PendingPermissionRow | undefined;
+    return row ? mapPendingPermissionRow(row) : null;
+  }
+
+  /** Phase 1 of two-phase HITL resolution: atomically claim `pending -> resolving` before calling daemon RPC.
+   * Also reclaims zombie `resolving` rows older than 30s (e.g. crashed mid-RPC) so approvals never deadlock permanently. */
+  beginResolvePendingPermission(
+    agentId: string,
+    requestId: string,
+    resolvedBy: string,
+    now = Date.now(),
+  ): { claimed: boolean; record: PendingPermissionRecord | null } {
+    if (this.closed || !agentId || !requestId) return { claimed: false, record: null };
+    const db = this.open();
+    const staleResolvingBefore = now - 30_000;
+    return this.inTransaction(db, () => {
+      const res = db
+        .prepare(
+          `UPDATE pending_permissions
+           SET status = 'resolving', resolved_by = ?, updated_at = ?
+           WHERE agent_id = ? AND request_id = ?
+             AND (status = 'pending' OR (status = 'resolving' AND updated_at <= ?))`,
+        )
+        .run(resolvedBy.slice(0, 128), now, agentId, requestId, staleResolvingBefore);
+      const row = db
+        .prepare("SELECT * FROM pending_permissions WHERE agent_id = ? AND request_id = ?")
+        .get(agentId, requestId) as PendingPermissionRow | undefined;
+      return {
+        claimed: Number(res.changes) > 0,
+        record: row ? mapPendingPermissionRow(row) : null,
+      };
+    });
+  }
+
+  /** Phase 2 commit: finalize `pending | resolving -> resolved | expired`. */
+  commitPendingPermissionResolution(
+    agentId: string,
+    requestId: string,
+    resolvedBy: string,
+    options?: { status?: "resolved" | "expired"; now?: number },
+  ): { claimed: boolean; record: PendingPermissionRecord | null } {
+    if (this.closed || !agentId || !requestId) return { claimed: false, record: null };
+    const db = this.open();
+    const now = options?.now ?? Date.now();
+    const targetStatus = options?.status ?? "resolved";
+    return this.inTransaction(db, () => {
+      const res = db
+        .prepare(
+          `UPDATE pending_permissions
+           SET status = ?, resolved_by = ?, updated_at = ?
+           WHERE agent_id = ? AND request_id = ? AND status IN ('pending', 'resolving')`,
+        )
+        .run(targetStatus, resolvedBy.slice(0, 128), now, agentId, requestId);
+      const row = db
+        .prepare("SELECT * FROM pending_permissions WHERE agent_id = ? AND request_id = ?")
+        .get(agentId, requestId) as PendingPermissionRow | undefined;
+      return {
+        claimed: Number(res.changes) > 0,
+        record: row ? mapPendingPermissionRow(row) : null,
+      };
+    });
+  }
+
+  /** Phase 2 rollback: revert `resolving -> pending` when daemon RPC fails so another retry can succeed. */
+  rollbackPendingPermissionResolution(agentId: string, requestId: string, now = Date.now()): boolean {
+    if (this.closed || !agentId || !requestId) return false;
+    const db = this.open();
+    const res = db
+      .prepare(
+        `UPDATE pending_permissions
+         SET status = 'pending', resolved_by = NULL, updated_at = ?
+         WHERE agent_id = ? AND request_id = ? AND status = 'resolving'`,
+      )
+      .run(now, agentId, requestId);
+    return Number(res.changes) > 0;
+  }
+
+  /** Atomically transition a pending permission to `resolved` (or `expired`); only the first claimant gets `claimed: true`. */
+  resolvePendingPermissionAtomically(
+    agentId: string,
+    requestId: string,
+    resolvedBy: string,
+    options?: { status?: "resolved" | "expired"; now?: number },
+  ): { claimed: boolean; record: PendingPermissionRecord | null } {
+    return this.commitPendingPermissionResolution(agentId, requestId, resolvedBy, options);
+  }
+
+  // ── Managed Worker Runs (TriggerBus State + CAS Epoch Lock) ────────────────
+
+  upsertManagedRun(input: {
+    agentId: string;
+    workspaceId?: string | null;
+    botId: string;
+    taskRef?: string | null;
+    serverId?: string | null;
+    expectsCodeChange?: boolean;
+    status?: ManagedRunRecord["status"];
+    progressFp?: string | null;
+    errorFp?: string | null;
+    now?: number;
+  }): ManagedRunRecord {
+    const now = input.now ?? Date.now();
+    const record: ManagedRunRecord = {
+      agentId: input.agentId,
+      workspaceId: input.workspaceId ?? null,
+      botId: input.botId,
+      taskRef: input.taskRef ?? null,
+      serverId: input.serverId ?? null,
+      expectsCodeChange: input.expectsCodeChange !== false,
+      turnEpoch: 0,
+      progressFp: input.progressFp ?? null,
+      errorFp: input.errorFp ?? null,
+      nudgeCount: 0,
+      stallCount: 0,
+      lastNudgeAt: null,
+      lastActivityAt: now,
+      status: input.status ?? "running",
+      updatedAt: now,
+    };
+    if (this.closed) return record;
+    const db = this.open();
+    db.prepare(
+      `INSERT INTO managed_runs
+       (agent_id, workspace_id, bot_id, task_ref, server_id, expects_code_change, turn_epoch, progress_fp, error_fp, nudge_count, stall_count, last_nudge_at, last_activity_at, status, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 0, NULL, ?, ?, ?)
+       ON CONFLICT(agent_id) DO UPDATE SET
+         workspace_id = COALESCE(excluded.workspace_id, managed_runs.workspace_id),
+         bot_id = excluded.bot_id,
+         task_ref = COALESCE(excluded.task_ref, managed_runs.task_ref),
+         server_id = COALESCE(excluded.server_id, managed_runs.server_id),
+         expects_code_change = excluded.expects_code_change,
+         progress_fp = COALESCE(excluded.progress_fp, managed_runs.progress_fp),
+         error_fp = COALESCE(excluded.error_fp, managed_runs.error_fp),
+         last_activity_at = excluded.last_activity_at,
+         status = excluded.status,
+         updated_at = excluded.updated_at`,
+    ).run(
+      record.agentId,
+      record.workspaceId,
+      record.botId,
+      record.taskRef,
+      record.serverId,
+      record.expectsCodeChange ? 1 : 0,
+      record.progressFp,
+      record.errorFp,
+      record.lastActivityAt,
+      record.status,
+      record.updatedAt,
+    );
+    return this.getManagedRun(record.agentId) ?? record;
+  }
+
+  getManagedRun(agentId: string): ManagedRunRecord | null {
+    if (this.closed || !agentId) return null;
+    const db = this.open();
+    const row = db.prepare("SELECT * FROM managed_runs WHERE agent_id = ?").get(agentId) as ManagedRunRow | undefined;
+    return row ? mapManagedRunRow(row) : null;
+  }
+
+  listActiveManagedRuns(botId?: string): ManagedRunRecord[] {
+    if (this.closed) return [];
+    const db = this.open();
+    const rows = (
+      botId
+        ? db
+            .prepare(
+              `SELECT * FROM managed_runs
+               WHERE bot_id = ? AND status IN ('running', 'idle', 'blocked')
+               ORDER BY updated_at DESC`,
+            )
+            .all(botId)
+        : db
+            .prepare(
+              `SELECT * FROM managed_runs
+               WHERE status IN ('running', 'idle', 'blocked')
+               ORDER BY updated_at DESC`,
+            )
+            .all()
+    ) as unknown as ManagedRunRow[];
+    return rows.map(mapManagedRunRow);
+  }
+
+  /** Reclaim zombie `'evaluating'` leases older than `staleBeforeMs` back to `'running'` (preserving `last_activity_at`). */
+  reclaimStaleEvaluatingRuns(staleBeforeMs: number, now = Date.now()): ManagedRunRecord[] {
+    if (this.closed) return [];
+    const db = this.open();
+    return this.inTransaction(db, () => {
+      const staleRows = db
+        .prepare(
+          `SELECT * FROM managed_runs
+           WHERE status = 'evaluating' AND updated_at <= ?
+           ORDER BY updated_at ASC`,
+        )
+        .all(staleBeforeMs) as unknown as ManagedRunRow[];
+      if (staleRows.length === 0) return [];
+      db.prepare(
+        `UPDATE managed_runs
+         SET status = 'running', updated_at = ?
+         WHERE status = 'evaluating' AND updated_at <= ?`,
+      ).run(now, staleBeforeMs);
+      return staleRows.map((row) => ({ ...mapManagedRunRow(row), status: "running" as const, updatedAt: now }));
+    });
+  }
+
+  /** Atomic CAS claim on `turn_epoch`: returns true iff `nextEpoch > current turn_epoch`.
+   * Optionally transitions `status` atomically (e.g. `"evaluating"`) to prevent concurrent scanner races. */
+  claimTurnEpoch(
+    agentId: string,
+    nextEpoch: number,
+    now = Date.now(),
+    options?: { setStatus?: ManagedRunRecord["status"] },
+  ): boolean {
+    if (this.closed || !agentId || !Number.isFinite(nextEpoch)) return false;
+    const db = this.open();
+    const epochInt = Math.floor(nextEpoch);
+    if (options?.setStatus) {
+      const res = db
+        .prepare(
+          `UPDATE managed_runs
+           SET turn_epoch = ?, status = ?, updated_at = ?
+           WHERE agent_id = ? AND turn_epoch < ?`,
+        )
+        .run(epochInt, options.setStatus, now, agentId, epochInt);
+      return Number(res.changes) > 0;
+    }
+    const res = db
+      .prepare(
+        `UPDATE managed_runs
+         SET turn_epoch = ?, updated_at = ?
+         WHERE agent_id = ? AND turn_epoch < ?`,
+      )
+      .run(epochInt, now, agentId, epochInt);
+    return Number(res.changes) > 0;
+  }
+
+  updateManagedRunState(
+    agentId: string,
+    patch: Partial<{
+      workspaceId: string | null;
+      progressFp: string | null;
+      errorFp: string | null;
+      nudgeCount: number;
+      stallCount: number;
+      lastNudgeAt: number | null;
+      lastActivityAt: number;
+      status: ManagedRunRecord["status"];
+      now: number;
+    }>,
+  ): ManagedRunRecord | null {
+    if (this.closed || !agentId) return null;
+    const db = this.open();
+    const current = this.getManagedRun(agentId);
+    if (!current) return null;
+    const now = patch.now ?? Date.now();
+    db.prepare(
+      `UPDATE managed_runs
+       SET workspace_id = ?,
+           progress_fp = ?,
+           error_fp = ?,
+           nudge_count = ?,
+           stall_count = ?,
+           last_nudge_at = ?,
+           last_activity_at = ?,
+           status = ?,
+           updated_at = ?
+       WHERE agent_id = ?`,
+    ).run(
+      patch.workspaceId !== undefined ? patch.workspaceId : current.workspaceId,
+      patch.progressFp !== undefined ? patch.progressFp : current.progressFp,
+      patch.errorFp !== undefined ? patch.errorFp : current.errorFp,
+      patch.nudgeCount !== undefined ? patch.nudgeCount : current.nudgeCount,
+      patch.stallCount !== undefined ? patch.stallCount : current.stallCount,
+      patch.lastNudgeAt !== undefined ? patch.lastNudgeAt : current.lastNudgeAt,
+      patch.lastActivityAt !== undefined ? patch.lastActivityAt : current.lastActivityAt,
+      patch.status !== undefined ? patch.status : current.status,
+      now,
+      agentId,
+    );
+    return this.getManagedRun(agentId);
+  }
+
+  // ── Append-Only Trigger Events Audit & Dedupe Log ──────────────────────────
+
+  recordTriggerEvent(input: {
+    id?: string;
+    source: string;
+    dedupeKey: string;
+    severity: string;
+    payload: unknown;
+    handledAction?: string;
+    now?: number;
+  }): { inserted: boolean; record: TriggerEventRecord } {
+    const now = input.now ?? Date.now();
+    const id = input.id ?? randomUUID();
+    const payloadJson = JSON.stringify(input.payload ?? {});
+    const handledAction = input.handledAction ?? "received";
+    const fallback: TriggerEventRecord = {
+      id,
+      source: input.source,
+      dedupeKey: input.dedupeKey,
+      severity: input.severity,
+      payloadJson,
+      handledAction,
+      createdAt: now,
+    };
+    if (this.closed) return { inserted: true, record: fallback };
+    const db = this.open();
+    return this.inTransaction(db, () => {
+      const existing = db
+        .prepare("SELECT * FROM trigger_events WHERE dedupe_key = ?")
+        .get(input.dedupeKey) as TriggerEventRow | undefined;
+      if (existing) {
+        return { inserted: false, record: mapTriggerEventRow(existing) };
+      }
+      try {
+        db.prepare(
+          `INSERT INTO trigger_events (id, source, dedupe_key, severity, payload_json, handled_action, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).run(id, input.source, input.dedupeKey, input.severity, payloadJson, handledAction, now);
+        return { inserted: true, record: fallback };
+      } catch (err) {
+        if (isUniqueConstraintError(err)) {
+          const raced = db
+            .prepare("SELECT * FROM trigger_events WHERE dedupe_key = ?")
+            .get(input.dedupeKey) as TriggerEventRow | undefined;
+          if (raced) return { inserted: false, record: mapTriggerEventRow(raced) };
+        }
+        throw err;
+      }
+    });
+  }
+
+  updateTriggerEventAction(dedupeKey: string, handledAction: string): boolean {
+    if (this.closed || !dedupeKey) return false;
+    const db = this.open();
+    const res = db
+      .prepare("UPDATE trigger_events SET handled_action = ? WHERE dedupe_key = ?")
+      .run(handledAction.slice(0, 128), dedupeKey);
+    return Number(res.changes) > 0;
+  }
+
+  listTriggerEvents(limit = 50): TriggerEventRecord[] {
+    if (this.closed) return [];
+    const db = this.open();
+    const safeLimit = Math.max(1, Math.min(500, limit));
+    const rows = db
+      .prepare("SELECT * FROM trigger_events ORDER BY created_at DESC, rowid DESC LIMIT ?")
+      .all(safeLimit) as unknown as TriggerEventRow[];
+    return rows.map(mapTriggerEventRow);
+  }
+
   // ── Lifecycle ──────────────────────────────────────────────────────────────
 
   clearBot(botId: string): void {
@@ -2248,6 +3032,8 @@ export class RuntimeDb {
       db.prepare("DELETE FROM activity_events WHERE bot_id = ?").run(botId);
       db.prepare("DELETE FROM schedule_runs WHERE bot_id = ?").run(botId);
       db.prepare("DELETE FROM interaction_tokens WHERE bot_id = ?").run(botId);
+      db.prepare("DELETE FROM pending_permissions WHERE bot_id = ?").run(botId);
+      db.prepare("DELETE FROM managed_runs WHERE bot_id = ?").run(botId);
       db.prepare(
         `UPDATE outbound_queue
          SET status = 'discarded',

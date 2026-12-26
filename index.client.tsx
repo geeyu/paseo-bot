@@ -1,5 +1,10 @@
-import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
-import { SidebarRow } from "@getpaseo/plugin/client/ui";
+import {
+  useWorkspace,
+  type PluginClientContext,
+  type PluginSidebarItemProps,
+  type PluginWorkspaceRowBadgeItemProps,
+} from "@getpaseo/plugin/client";
+import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ImI18nProvider } from "./client/i18n-provider.tsx";
 import { imMessages, useImI18n } from "./client/i18n.ts";
@@ -18,6 +23,7 @@ const botQueryClient = new QueryClient({
 
 function BotSidebarItem(props: PluginSidebarItemProps) {
   const { t } = useImI18n();
+  const SidebarRow = PaseoUi.SidebarRow;
   return (
     <SidebarRow
       icon={{ svg: BOT_SIDEBAR_SVG }}
@@ -28,7 +34,21 @@ function BotSidebarItem(props: PluginSidebarItemProps) {
   );
 }
 
+function BotManagedWorkspaceBadge(props: PluginWorkspaceRowBadgeItemProps) {
+  const WorkspaceRowBadge = PaseoUi.WorkspaceRowBadge;
+  const isManaged = useWorkspace(props.workspaceId, (ws) => {
+    const meta = (ws as { metadata?: Record<string, unknown> | null }).metadata;
+    return meta?.["paseo.notify.owner"] === "paseo-bot";
+  });
+  const { t } = useImI18n();
+  if (!isManaged || typeof WorkspaceRowBadge !== "function") return null;
+  return <WorkspaceRowBadge icon={{ svg: BOT_BADGE_SVG }} label={t("status.botManaged")} tone="info" />;
+}
+
 export default function contribute(client: PluginClientContext) {
+  const supportsWorkspaceRowBadge =
+    typeof client.addWorkspaceRowBadgeItem === "function" && typeof PaseoUi.WorkspaceRowBadge === "function";
+
   const removers = [
     client.addScreen({
       id: "bots",
@@ -108,6 +128,20 @@ export default function contribute(client: PluginClientContext) {
       keywords: ["bot", "bots", "settings", "配置", "设置", "机器人", "im"],
       onSelect: (context) => context.openSettings("bot-settings"),
     }),
+    ...(supportsWorkspaceRowBadge
+      ? [
+          client.addWorkspaceRowBadgeItem({
+            id: "bot-managed",
+            title: imMessages.message("status.botManaged"),
+            icon: { svg: BOT_BADGE_SVG },
+            Component: (props) => (
+              <ImI18nProvider>
+                <BotManagedWorkspaceBadge {...props} />
+              </ImI18nProvider>
+            ),
+          }),
+        ]
+      : []),
   ];
   return () => {
     for (const remove of removers) remove();

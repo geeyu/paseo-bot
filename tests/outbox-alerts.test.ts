@@ -107,10 +107,10 @@ test("RuntimeDb v1 -> v2 原地原子迁移：保留存量数据、保持 WAL+NO
     legacy.prepare(`INSERT INTO runtime_meta (key, value) VALUES ('schedules_migrated', '1')`).run();
     legacy.close();
 
-    // 2. 使用新版 RuntimeDb 原地打开，自动迁移到 v2
+    // 2. 使用新版 RuntimeDb 原地打开，自动迁移到 v3
     const db = new RuntimeDb(dbPath);
     try {
-      assert.equal(db.getSchemaVersion(), 2);
+      assert.equal(db.getSchemaVersion(), 3);
       assert.equal(db.list("bot_a").length, 1);
       assert.equal(db.list("bot_a")[0]?.title, "历史对话");
       assert.equal(db.listScheduleRuns({ scheduleId: "sched_1" }).length, 1);

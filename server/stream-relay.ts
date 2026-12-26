@@ -103,8 +103,8 @@ const PASEO_INTERNAL_ATTACHMENT_IMG_RE =
   /^\s*!\[[^\]]*\]\(file:\/\/[^)\n]*[\\/]\.paseo[\\/]paseo-attachments[\\/][^)\n]+\)\s*$/i;
 const PASEO_INTERNAL_ATTACHMENT_LINE_RE =
   /^\s*!\[[^\]]*\]\(file:\/\/[^)\n]*[\\/]\.paseo[\\/]paseo-attachments[\\/][^)\n]+\)\s*$/gim;
-const SILENT_CONTROL_TOKENS = ["card_sent", "heartbeat_ok"] as const;
-const SILENT_CONTROL_LINE_RE = /^\s*(?:CARD_SENT|HEARTBEAT_OK)\s*$/gim;
+const SILENT_CONTROL_TOKENS = ["card_sent", "heartbeat_ok", "no_reply"] as const;
+const SILENT_CONTROL_LINE_RE = /^\s*(?:CARD_SENT|HEARTBEAT_OK|NO_REPLY)\s*$/gim;
 
 /** True when Paseo synthesized an `assistant_message` solely to display a tool's
  * internal image attachment (e.g. `read` on a reference image or headless browser
@@ -194,6 +194,8 @@ export function describeToolActivity(toolName?: string | null): string {
   return `正在调用 ${short}`;
 }
 
+export type RelayPhase = "waiting_anchor" | "capturing" | "sealed";
+
 export interface TimelineStreamRelayOptions {
   flushIntervalMs?: number;
   flushMinChars?: number;
@@ -206,27 +208,51 @@ export interface TimelineStreamRelayOptions {
   enforceLocalContainment?: boolean;
   /** Replace inline Markdown/HTML images with clean links (or strip broken tags) during streaming. */
   replaceInlineImages?: boolean;
+  /** Anchor `user_message.messageId` (or `clientMessageId`) to enforce 3-state turn isolation:
+   * `waiting_anchor -> capturing -> sealed`. Omit for legacy unanchored streaming compatibility. */
+  anchorMessageId?: string;
+  /** True when resuming an already-dispatched message (`alreadySent === true`); immediately resolves
+   * `anchorMessageId` from persisted timeline history so the relay never deadlocks in `waiting_anchor`. */
+  alreadyAnchored?: boolean;
+  /** Invoked when the relay binds to the target turn's `turnId` upon observing `anchorMessageId`. */
+  onTurnBound?: (turnId: string) => void;
+  /** Invoked as timeline events/sequence numbers advance during `capturing`. */
+  onSeqAdvance?: (seq: number, turnId?: string) => void;
   onError?: (error: unknown) => void;
 }
 
 export interface TimelineStreamRelay {
   /** Begin capturing live `assistant_message`, `tool_call`, and `reasoning` events for the current turn. */
   arm(): void;
+  /** Inspect persisted timeline tail to bind `anchorMessageId` immediately on recovery/reconnect. */
+  syncAnchorFromTimeline(): Promise<boolean>;
   /** Flush any buffered delta, wait for all in-flight pushes, and unsubscribe. */
   finalize(): Promise<void>;
   /** Immediately unsubscribe without pushing further deltas. */
   dispose(): void;
   /** All Markdown/HTML images encountered across intermediate and final streamed blocks (pre-DLP). */
   collectedImages(): ExtractedMarkdownImage[];
+  /** Current 3-state relay phase (`waiting_anchor` | `capturing` | `sealed`). */
+  phase(): RelayPhase;
+  /** Bound turnId once observed from the anchored `user_message` or timeline event. */
+  boundTurnId(): string | null;
 }
 
 interface TimelineLikeEvent {
+  seq?: number;
+  seqEnd?: number;
+  turnId?: string | null;
   event?: {
     type?: string;
+    seq?: number;
+    seqEnd?: number;
+    turnId?: string | null;
     item?: {
       type?: string;
       text?: string;
       messageId?: string;
+      clientMessageId?: string;
+      turnId?: string | null;
       name?: string;
       status?: string;
       callId?: string;
@@ -253,10 +279,19 @@ export async function attachTimelineStreamRelay(
 ): Promise<TimelineStreamRelay> {
   const noop: TimelineStreamRelay = {
     arm() {},
+    async syncAnchorFromTimeline() {
+      return false;
+    },
     async finalize() {},
     dispose() {},
     collectedImages() {
       return [];
+    },
+    phase() {
+      return "sealed";
+    },
+    boundTurnId() {
+      return null;
     },
   };
 
@@ -269,9 +304,13 @@ export async function attachTimelineStreamRelay(
   const flushIntervalMs = options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
   const flushMinChars = options.flushMinChars ?? DEFAULT_FLUSH_MIN_CHARS;
   const dlpHoldbackEnabled = options.dlp?.enabled === true;
+  const anchorMessageId = options.anchorMessageId?.trim() || undefined;
 
   let armed = false;
   let disposed = false;
+  let relayPhase: RelayPhase = anchorMessageId ? "waiting_anchor" : "capturing";
+  let anchoredTurnId: string | null = null;
+  let observedSeqCounter = 0;
   let hasFlushedAny = false;
   let sawCumulative = false;
   let currentMessageId: string | undefined;
@@ -453,20 +492,163 @@ export async function attachTimelineStreamRelay(
     }
   }
 
+  function sealRelay(): void {
+    if (relayPhase === "sealed") return;
+    relayPhase = "sealed";
+    if (canStreamContent) {
+      flushPendingSegment();
+      enqueueFlush(true);
+    } else if (canStreamSegments) {
+      emitProgressiveSegment();
+    }
+  }
+
+  async function syncAnchorFromTimeline(): Promise<boolean> {
+    if (!anchorMessageId || disposed || signal.aborted || relayPhase !== "waiting_anchor") {
+      return relayPhase === "capturing";
+    }
+    const refetch = agent.timeline?.refetch;
+    if (typeof refetch !== "function") return false;
+    try {
+      const page = await refetch.call(agent.timeline, { direction: "tail", limit: 20 });
+      const entries = (page?.entries ?? []) as Array<{
+        seqEnd?: number;
+        turnId?: string | null;
+        item?: { type?: string; messageId?: string; clientMessageId?: string; turnId?: string | null };
+      }>;
+      let matchedIndex = -1;
+      let matchedTurnId: string | null = null;
+      let maxSeq = 0;
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i]!;
+        if (typeof entry.seqEnd === "number" && entry.seqEnd > maxSeq) maxSeq = entry.seqEnd;
+        const item = entry.item;
+        if (item?.type === "user_message" && (item.messageId === anchorMessageId || item.clientMessageId === anchorMessageId)) {
+          matchedIndex = i;
+          matchedTurnId =
+            (typeof entry.turnId === "string" && entry.turnId) ||
+            (typeof item.turnId === "string" && item.turnId) ||
+            null;
+        }
+      }
+      if (matchedIndex < 0) return false;
+
+      // Check if a newer non-matching user_message already followed our anchor.
+      const hasSubsequentUserTurn = entries.slice(matchedIndex + 1).some((entry) => {
+        if (entry.item?.type !== "user_message") return false;
+        const msgMatch =
+          entry.item.messageId === anchorMessageId || entry.item.clientMessageId === anchorMessageId;
+        const turnMatch = Boolean(matchedTurnId && (entry.turnId === matchedTurnId || entry.item.turnId === matchedTurnId));
+        return !msgMatch && !turnMatch;
+      });
+      if (hasSubsequentUserTurn) {
+        sealRelay();
+        return false;
+      }
+
+      if (relayPhase === "waiting_anchor") {
+        relayPhase = "capturing";
+        if (matchedTurnId) {
+          anchoredTurnId = matchedTurnId;
+          options.onTurnBound?.(matchedTurnId);
+        }
+        observedSeqCounter = Math.max(observedSeqCounter, maxSeq);
+        if (observedSeqCounter > 0) {
+          options.onSeqAdvance?.(observedSeqCounter, anchoredTurnId ?? undefined);
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function handleEvent(raw: TimelineLikeEvent): void {
     if (!armed || disposed || signal.aborted) return;
+    if (relayPhase === "sealed") return;
+    const topType = (raw as { type?: string } | null)?.type;
+    // Recover anchor automatically after websocket reconnect or timeline replacement (top-level or nested event)
+    // so waiting_anchor never deadlocks.
+    if (
+      topType === "subscription_restored" ||
+      topType === "replacement" ||
+      raw?.event?.type === "subscription_restored" ||
+      raw?.event?.type === "replacement"
+    ) {
+      if (anchorMessageId && relayPhase === "waiting_anchor") {
+        void syncAnchorFromTimeline();
+      }
+      return;
+    }
     const event = raw?.event;
     if (!event) return;
     if (event.type !== "timeline") return;
     const item = event.item;
     if (!item || typeof item.type !== "string") return;
 
+    const eventTurnId =
+      (typeof item.turnId === "string" && item.turnId) ||
+      (typeof event.turnId === "string" && event.turnId) ||
+      (typeof raw.turnId === "string" && raw.turnId) ||
+      null;
+    const eventSeq =
+      typeof event.seqEnd === "number"
+        ? event.seqEnd
+        : typeof event.seq === "number"
+          ? event.seq
+          : typeof raw.seqEnd === "number"
+            ? raw.seqEnd
+            : typeof raw.seq === "number"
+              ? raw.seq
+              : null;
+
     if (item.type === "user_message") {
-      // A steered or subsequent user message resets block tracking for the turn.
+      if (anchorMessageId) {
+        const msgMatch =
+          item.messageId === anchorMessageId || item.clientMessageId === anchorMessageId;
+        if (relayPhase === "waiting_anchor") {
+          if (msgMatch) {
+            relayPhase = "capturing";
+            if (eventTurnId) {
+              anchoredTurnId = eventTurnId;
+              options.onTurnBound?.(eventTurnId);
+            }
+            observedSeqCounter = eventSeq !== null ? Math.max(observedSeqCounter, eventSeq) : observedSeqCounter + 1;
+            options.onSeqAdvance?.(observedSeqCounter, anchoredTurnId ?? undefined);
+          }
+          return;
+        }
+        // Currently capturing: any subsequent user_message not belonging to our anchor/turn seals the relay immediately.
+        const sameTurn =
+          msgMatch || (Boolean(anchoredTurnId) && Boolean(eventTurnId) && eventTurnId === anchoredTurnId);
+        if (!sameTurn) {
+          sealRelay();
+          return;
+        }
+      }
+      // Unanchored or same-turn steered user message resets block tracking for the turn.
       resetSegment(false, false);
       needsBlockBreak = false;
       return;
     }
+
+    if (anchorMessageId) {
+      if (relayPhase === "waiting_anchor") {
+        // Ignore stale output from previous or concurrent turns before our anchor arrives.
+        return;
+      }
+      if (!anchoredTurnId && eventTurnId) {
+        anchoredTurnId = eventTurnId;
+        options.onTurnBound?.(eventTurnId);
+      } else if (anchoredTurnId && eventTurnId && eventTurnId !== anchoredTurnId) {
+        sealRelay();
+        return;
+      }
+    }
+
+    // Live `agent_stream` frames may omit `seq`: fall back to monotonic observed counter so `turn_relay` advances.
+    observedSeqCounter = eventSeq !== null ? Math.max(observedSeqCounter, eventSeq) : observedSeqCounter + 1;
+    options.onSeqAdvance?.(observedSeqCounter, anchoredTurnId ?? undefined);
 
     if (item.type === "tool_call") {
       // Intervening tool call completes any preceding narrative segment (flush as standalone msg on typing channels).
@@ -603,25 +785,34 @@ export async function attachTimelineStreamRelay(
     return noop;
   }
 
+  if (options.alreadyAnchored && anchorMessageId) {
+    await syncAnchorFromTimeline();
+  }
+
   return {
     arm() {
       armed = true;
     },
+    syncAnchorFromTimeline,
     async finalize() {
       if (disposed) return;
       if (unsubscribe) {
         unsubscribe();
         unsubscribe = null;
       }
-      if (canStreamContent) {
-        flushPendingSegment();
-        enqueueFlush(true);
+      if (relayPhase !== "sealed") {
+        relayPhase = "sealed";
+        if (canStreamContent) {
+          flushPendingSegment();
+          enqueueFlush(true);
+        }
       }
       await pushChain;
       disposed = true;
     },
     dispose() {
       disposed = true;
+      relayPhase = "sealed";
       if (flushTimer !== null) {
         clearTimeout(flushTimer);
         flushTimer = null;
@@ -634,6 +825,12 @@ export async function attachTimelineStreamRelay(
     },
     collectedImages() {
       return [...capturedImages];
+    },
+    phase() {
+      return relayPhase;
+    },
+    boundTurnId() {
+      return anchoredTurnId;
     },
   };
 }

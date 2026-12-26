@@ -13,6 +13,83 @@ export const CONVERSATION_LABEL = "im/conversation";
 export const TARGET_CHAT_LABEL = "im/target-chat";
 export const SPACE_LABEL = "im/space";
 export const A2A_TRACE_LABEL = "im/a2a-trace";
+export const OWNER_MAIN_CONVERSATION_KEY = "owner:main";
+
+/** Compute a stable fingerprint strictly over Agent-affecting config fields
+ * (provider/model/mode/thinking/systemPrompt/toolPolicy/spacePath/target identity).
+ * Changes to channel credentials, callbacks, policy, or name leave this fingerprint
+ * untouched so shared owner sessions are never needlessly destroyed and recreated. */
+export function computeAgentConfigFingerprint(
+  config: Connection,
+  target: Target,
+  effectiveSpacePath: string | null,
+): string {
+  const botCfg = resolveBotConfig(config.bot);
+  const targetDescriptor =
+    target.kind === "agent"
+      ? { kind: "agent", agentId: target.agentId }
+      : target.kind === "space"
+        ? { kind: "space", path: resolve(target.path), profile: target.profile }
+        : target.kind === "project"
+          ? {
+              kind: "project",
+              projectId: target.projectId,
+              workspaceMode: target.workspaceMode,
+              profile: target.profile,
+            }
+          : { kind: "workspace", workspaceId: target.workspaceId, profile: target.profile };
+
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        target: targetDescriptor,
+        spacePath: effectiveSpacePath ? resolve(effectiveSpacePath) : null,
+        toolPolicy: botCfg.toolPolicy,
+        identity: botCfg.identity,
+        memory: {
+          enabled: botCfg.memory.enabled,
+          backend: botCfg.memory.backend,
+          inheritShared: botCfg.memory.inheritShared,
+        },
+        knowledge: botCfg.knowledge,
+      }),
+    )
+    .digest("hex")
+    .slice(0, 16);
+}
+
+/** Resolve canonical conversation key: when `unifiedOwnerSession` is enabled,
+ * Paseo UI chat (`playground:main`) and authorized owner DMs map to `"owner:main"`,
+ * sharing one persistent butler agent while keeping every group chat and every
+ * unrecognized DM sender strictly isolated (Fail-Closed). */
+export function resolveCanonicalConversationKey(
+  config: Connection,
+  input: {
+    kind: "ui" | "dm" | "group";
+    rawConversationKey: string;
+    senderId?: string | null;
+    ownerId?: string | null;
+  },
+): string {
+  if (input.kind === "group") return input.rawConversationKey;
+  const botCfg = resolveBotConfig(config.bot);
+  if (!botCfg.unifiedOwnerSession) return input.rawConversationKey;
+  if (input.kind === "ui") return OWNER_MAIN_CONVERSATION_KEY;
+
+  // DM: Fail-Closed security boundary — unify ONLY when the sender explicitly matches
+  // a configured operator OR the paired ownerId. Never fall back to owner:main for strangers.
+  const sender = input.senderId?.trim() || "";
+  if (!sender) return input.rawConversationKey;
+  const operators = config.policy.operators.map((op) => op.trim()).filter(Boolean);
+  if (operators.includes(sender)) {
+    return OWNER_MAIN_CONVERSATION_KEY;
+  }
+  const pairedOwner = input.ownerId?.trim();
+  if (pairedOwner && pairedOwner === sender) {
+    return OWNER_MAIN_CONVERSATION_KEY;
+  }
+  return input.rawConversationKey;
+}
 
 export interface PrepareResult {
   agentId: string;
@@ -229,19 +306,32 @@ export class Router {
     const knownConv = persistConversation ? (state.get().conversations[conversationKey] ?? null) : null;
     const known = knownConv?.agentId ?? null;
     const sessionNonce = state.get().conversationResets?.[conversationKey] ?? 0;
+    const explicitSpacePre = config.bot?.spacePath?.trim();
+    const preSpacePath = explicitSpacePre
+      ? resolve(explicitSpacePre)
+      : target.kind === "space"
+        ? resolve(target.path)
+        : null;
+    const preFingerprint = computeAgentConfigFingerprint(config, target, preSpacePath);
     let recreateSuffix = sessionNonce > 0 ? `-n${sessionNonce}` : "";
     if (known) {
       const targetSwitchedAgent = target.kind === "agent" && known !== target.agentId;
-      const staleRevision =
+      // Split versioning: when `agentConfigFingerprint` is present, only rotate when
+      // agent-affecting config actually changed (ignore channel/credential/policy revision bumps).
+      // Legacy state entries without `agentConfigFingerprint` fall back to `configRevision`.
+      const hasStoredFingerprint = Boolean(knownConv?.agentConfigFingerprint);
+      const staleAgentConfig =
         target.kind !== "agent" &&
-        (knownConv?.configRevision !== null && knownConv?.configRevision !== undefined
-          ? knownConv.configRevision !== config.revision
-          : config.revision > 0);
-      if (targetSwitchedAgent || staleRevision) {
-        if (staleRevision) {
+        (hasStoredFingerprint
+          ? knownConv!.agentConfigFingerprint !== preFingerprint
+          : knownConv?.configRevision !== null && knownConv?.configRevision !== undefined
+            ? knownConv.configRevision !== config.revision
+            : config.revision > 0);
+      if (targetSwitchedAgent || staleAgentConfig) {
+        if (staleAgentConfig) {
           this.log(
             "info",
-            `检测到机器人配置版本升级（${knownConv?.configRevision ?? "legacy"} → v${config.revision}），自动重建会话以加载最新人设与安全策略（conv=${conversationKey.slice(0, 40)}）`,
+            `检测到 Agent 核心配置变更（${knownConv?.agentConfigFingerprint ?? `rev:${knownConv?.configRevision ?? "legacy"}`} → ${preFingerprint}），重建会话以加载最新模型/人设/安全策略（conv=${conversationKey.slice(0, 40)}）`,
           );
           recreateSuffix = `${recreateSuffix}-rev${config.revision}`;
         }
@@ -251,6 +341,12 @@ export class Router {
       } else {
         const snapshot = await refreshLinkedAgent(api.agents.ref(known));
         if (snapshot && !snapshot.agent.archivedAt && snapshot.agent.status !== "closed") {
+          if (persistConversation && knownConv && knownConv.configRevision !== config.revision) {
+            await state.mutate((draft) => {
+              const entry = draft.conversations[conversationKey];
+              if (entry) entry.configRevision = config.revision;
+            });
+          }
           return { agentId: known, context: "" };
         }
         // 已归档/关闭：按归档时间轮换幂等键，否则幂等创建会退回同一个死 agent
@@ -284,6 +380,7 @@ export class Router {
             agentId: target.agentId,
             workspaceId: snapshot.agent.workspaceId ?? null,
             configRevision: config.revision,
+            agentConfigFingerprint: preFingerprint,
             sessionNonce,
             updatedAt: Date.now(),
           };
@@ -368,17 +465,14 @@ export class Router {
       snap: { agent: { archivedAt?: string | null; status?: string | null } } | null | undefined,
     ) => Boolean(snap && !snap.agent.archivedAt && snap.agent.status !== "closed");
 
-    // Scope idempotencyKey to stable config fields only (excluding dynamic daily logs
-    // injected by buildSessionMemoryContext) so daily log rotation never spawns orphan agents.
+    // Scope idempotencyKey to stable agent-affecting config fields only (excluding dynamic daily logs
+    // and unrelated channel/policy revisions) so daily log rotation or credential edits never spawn orphan agents.
+    const storedAgentFingerprint = computeAgentConfigFingerprint(config, target, preSpacePath);
     const configFingerprint = createHash("sha256")
       .update(
         JSON.stringify({
           workspaceId: workspace.id,
-          provider: profile.provider,
-          modeId: profile.modeId ?? "",
-          thinkingOptionId: profile.thinkingOptionId ?? "",
-          systemPrompt: profile.systemPrompt ?? "",
-          revision: config.revision,
+          agentConfigFingerprint: storedAgentFingerprint,
           background: Boolean(options?.background),
         }),
       )
@@ -434,6 +528,7 @@ export class Router {
           agentId: aliveId,
           workspaceId: created?.agent.workspaceId ?? workspace.id ?? null,
           configRevision: config.revision,
+          agentConfigFingerprint: storedAgentFingerprint,
           sessionNonce,
           updatedAt: Date.now(),
         };

@@ -28,6 +28,7 @@ import { buildReportPublishTool } from "./narrow-tools.ts";
 import { buildPaseoAdminTools } from "./paseo-admin.ts";
 import { parseNaturalTrigger, type Scheduler } from "./scheduler.ts";
 import { readSpaceCapabilitiesSync } from "./space-config.ts";
+import type { DispatchPort } from "./spi.ts";
 import { filterToolsByPolicy, resolveEffectiveToolCatalog } from "./tool-policy.ts";
 
 export interface SendCardToolInput {
@@ -77,6 +78,14 @@ export interface BotToolDeps {
   generateImages?: (input: GenerateImageSubagentInput) => Promise<GenerateImageSubagentResult>;
   openImageStudio?: (input: OpenImageStudioToolInput) => Promise<OpenImageStudioToolResult>;
   openVikingApiKey?: string;
+  /** Tool names already attached to this session before paseo-bot runs (for lazy `pm_dispatch` detection). */
+  existingToolNames?: ReadonlySet<string>;
+  /** True when `paseo-project-notes` is enabled on this host (closes alphabetical hook-order race where paseo-bot runs before paseo-project-notes). */
+  projectNotesInstalled?: boolean;
+  /** True when remote Paseo hosts are configured so cross-host `im_dispatch_worker` remains available. */
+  hasRemoteHosts?: boolean;
+  /** Optional SDK DispatchPort backing `im_dispatch_worker` and non-blocking `im_paseo_agent(run)`. */
+  dispatchPort?: DispatchPort;
   onMemoryChanged: (botId: string) => void;
   onCardSent?: (res: SendCardToolResult) => void;
   onSecurityAudit?: (title: string, summary: string, status?: "ok" | "error" | "info") => void;
@@ -87,6 +96,11 @@ export type BotAgentToolDeps = BotToolDeps;
 export function buildBotAgentTools(deps: BotToolDeps): AgentToolDefinition[] {
   const botConfig = resolveBotConfig(deps.bot.bot);
   const spaceCaps = readSpaceCapabilitiesSync(deps.spacePath);
+  // Lazy + config-probed detection (red-team P0-5): combine `request.tools` and host plugin config so
+  // alphabetical hook order (`paseo-bot` < `paseo-project-notes`) never causes `im_dispatch_worker` to leak on same-host setups.
+  const hasPmDispatch =
+    Boolean(deps.existingToolNames?.has("pm_dispatch")) || Boolean(deps.projectNotesInstalled);
+  const allowDispatchWorker = Boolean(deps.dispatchPort) && (!hasPmDispatch || Boolean(deps.hasRemoteHosts));
   // Single source of truth for effective capabilities: bot.toolPolicy ∩ spaceCaps ∩ runtime deps ∩ allow/deny lists.
   const catalog = resolveEffectiveToolCatalog({
     bot: botConfig,
@@ -97,6 +111,7 @@ export function buildBotAgentTools(deps: BotToolDeps): AgentToolDefinition[] {
     hasGenerateImages: Boolean(deps.generateImages),
     hasOpenImageStudio: Boolean(deps.openImageStudio),
     hasPaseoAdmin: true,
+    hasDispatchWorker: allowDispatchWorker,
     hasKnowledgeDeps: true,
   });
   const { policy, knowledgeNamespaces: effectiveKnowledgeNamespaces, tools: activeToolNames } = catalog;
@@ -983,9 +998,78 @@ export function buildBotAgentTools(deps: BotToolDeps): AgentToolDefinition[] {
     tools.push(
       ...buildPaseoAdminTools({
         dlp: botConfig.dlp,
+        botId: deps.bot.id,
+        dispatchPort: deps.dispatchPort,
+        blockSameHostBareRun: hasPmDispatch,
         onAudit: deps.onSecurityAudit,
       }),
     );
+
+    if (allowDispatchWorker && deps.dispatchPort) {
+      const dispatchPort = deps.dispatchPort;
+      tools.push(
+        defineAgentTool({
+          name: "im_dispatch_worker",
+          title: "异步派发托管研发 Worker（跨机或无看板降级）",
+          description:
+            "通过 Paseo SDK 异步拉起受 `paseo-bot` TriggerBus 托管的隔离 Worker Agent（自动写入 5 项标准归属标签与 `paseo.dispatch-depth=1`，预生成 UUID 防结果丢失），支持跨主机 `serverId` 与隔离 worktree。完成后由 TriggerBus 自动校验、合并汇总并在必要时触发独立只读验收。",
+          input: z.object({
+            prompt: z.string().trim().min(1).max(10_000).describe("清晰的研发/排障任务指令"),
+            taskRef: z.string().trim().max(128).optional().describe("可选任务编号或看板引用"),
+            workspaceId: z.string().trim().max(128).optional().describe("复用已有工作区 ID"),
+            cwd: z.string().trim().max(512).optional().describe("仓库/工作目录路径"),
+            projectId: z.string().trim().max(128).optional().describe("可选项目 ID（创建隔离 worktree 时使用）"),
+            branchName: z.string().trim().max(128).optional().describe("可选隔离 worktree 新分支名"),
+            baseRef: z.string().trim().max(128).optional().describe("可选 worktree 基线分支"),
+            provider: z.string().trim().max(128).optional().describe("Worker 使用的 provider/model"),
+            modeId: z.string().trim().max(64).optional().describe("权限模式（如 workspace-write / full）"),
+            thinkingOptionId: z.string().trim().max(64).optional().describe("思考等级"),
+            serverId: z.string().trim().max(128).optional().describe("可选远端主机 serverId（留空为本机）"),
+            expectsCodeChange: z.boolean().default(true).describe("是否预期产生代码改动（用于 Tier-0 P0-4 防假完工校验）"),
+            title: z.string().trim().max(120).optional().describe("Worker 会话标题"),
+          }),
+          async execute(input) {
+            try {
+              if (hasPmDispatch && !input.serverId?.trim()) {
+                return {
+                  isError: true,
+                  text: "当前宿主机已启用 paseo-project-notes，本机研发任务请使用 pm_dispatch 派发看板任务卡；仅跨主机派发时才通过 im_dispatch_worker 并显式传入远端 serverId。",
+                };
+              }
+              const receipt = await dispatchPort.dispatchWorker({
+                botId: deps.bot.id,
+                prompt: input.prompt,
+                ...(input.taskRef ? { taskRef: input.taskRef } : {}),
+                ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
+                ...(input.cwd ? { cwd: input.cwd } : {}),
+                ...(input.projectId ? { projectId: input.projectId } : {}),
+                ...(input.branchName ? { branchName: input.branchName } : {}),
+                ...(input.baseRef ? { baseRef: input.baseRef } : {}),
+                ...(input.provider ? { provider: input.provider } : {}),
+                ...(input.modeId ? { modeId: input.modeId } : {}),
+                ...(input.thinkingOptionId ? { thinkingOptionId: input.thinkingOptionId } : {}),
+                ...(input.serverId ? { serverId: input.serverId } : {}),
+                expectsCodeChange: input.expectsCodeChange,
+                ...(input.title ? { title: input.title } : {}),
+                dispatchDepth: 1,
+              });
+              deps.onSecurityAudit?.(
+                "异步派发托管 Worker",
+                `agent=${receipt.agentId.slice(0, 8)} ws=${receipt.workspaceId ?? "-"} host=${receipt.serverId ?? "local"}`,
+                "ok",
+              );
+              return {
+                text: `已异步派发托管 Worker（agentId=${receipt.agentId}, workspaceId=${receipt.workspaceId ?? "-"}, host=${receipt.serverId ?? "local"}）。已写入标准托管标签并接入 TriggerBus 自动闭环，无需手动轮询。`,
+                structuredContent: receipt,
+              };
+            } catch (error) {
+              const msg = error instanceof Error ? error.message : String(error);
+              return { isError: true, text: `派发托管 Worker 失败：${msg}` };
+            }
+          },
+        }),
+      );
+    }
   }
 
   return filterToolsByPolicy(

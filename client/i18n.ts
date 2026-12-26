@@ -63,6 +63,7 @@ const en = {
     noDestination: "Space not bound",
     connecting: "Connecting…",
     ready: "Running",
+    botManaged: "Bot Managed",
   },
   channel: {
     listLoading: "Loading bots…",
@@ -564,6 +565,7 @@ const zh: Resource = {
     noDestination: "待绑定 Space",
     connecting: "连接中…",
     ready: "运行中",
+    botManaged: "Bot 托管",
   },
   channel: {
     listLoading: "正在加载机器人名册…",

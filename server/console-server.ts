@@ -24,6 +24,7 @@ import {
   type ScheduleEntry,
   type SpaceCapabilitiesConfig,
 } from "../shared/config.ts";
+import { triggerEnvelopeSchema, type TriggerEnvelopeInput } from "../shared/orchestration-policy.ts";
 import { buildToolPolicyLocks, type ToolPolicyLocks } from "../shared/console-contract.ts";
 import {
   memoryCategorySchema,
@@ -51,6 +52,7 @@ import type { HealthSnapshot } from "./health-monitor.ts";
 import { consoleConfigPath } from "./paths.ts";
 import type { ActivityEvent, ScheduleRunRecord } from "./runtime-db.ts";
 import type { UpsertScheduleInput } from "./scheduler.ts";
+import type { TriggerIngressResult } from "./spi.ts";
 import { resolveEffectiveToolPolicy } from "./tool-policy.ts";
 import type { UpsertWebhookInput } from "./webhooks.ts";
 
@@ -159,6 +161,7 @@ export interface ConsoleHandlers {
   discardOutbox?: (id: string) => { ok: boolean; record: OutboundQueueItemView | null };
   listAlerts?: (options?: { state?: string; botId?: string; limit?: number }) => { alerts: AlertIncidentView[] };
   ackAlert?: (id: string) => { ok: boolean; alert: AlertIncidentView | null };
+  ingestTrigger?: (envelope: TriggerEnvelopeInput) => Promise<TriggerIngressResult>;
   subscribeEvents: (listener: (event: ImEvent) => void) => () => void;
   eventSnapshot: (reason?: string, connectionId?: string | null) => ImEvent;
 }
@@ -1176,6 +1179,33 @@ export class BotConsoleServer {
         return c.json({
           ...res,
           ...(res.ok === false ? { error: "告警确认失败" } : {}),
+        });
+      } catch (err) {
+        return c.json({ ok: false, error: errMsg(err) }, 400);
+      }
+    });
+
+    // ── Loopback TriggerEnvelope Ingress (TriggerBus) ─────────────────────
+
+    app.post("/api/triggers", async (c) => {
+      try {
+        if (!h.ingestTrigger) {
+          return c.json({ ok: false, error: "当前实例未启用 TriggerBus 入口" }, 503);
+        }
+        const rawSourceHeader = c.req.header("x-paseo-trigger-source")?.trim();
+        if (rawSourceHeader && !/^[a-z0-9._-]{1,64}$/i.test(rawSourceHeader)) {
+          return c.json({ ok: false, error: "X-Paseo-Trigger-Source 请求头格式无效" }, 400);
+        }
+        const body = await c.req.json();
+        const envelope = triggerEnvelopeSchema.parse(body);
+        const res = await h.ingestTrigger(envelope);
+        return c.json({
+          ok: true,
+          accepted: res.accepted,
+          deduplicated: res.deduplicated,
+          eventId: res.eventId,
+          action: res.action,
+          wokenButler: res.wokenButler,
         });
       } catch (err) {
         return c.json({ ok: false, error: errMsg(err) }, 400);

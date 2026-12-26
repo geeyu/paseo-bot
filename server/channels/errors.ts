@@ -50,7 +50,7 @@ const BARE_TARGET_PREFIXES = new Set([
   "channel:",
 ]);
 
-const SYNTHETIC_TARGET_PREFIX_RE = /^(?:playground|schedule|heartbeat|webhook|a2a|consolidate):/i;
+const SYNTHETIC_TARGET_PREFIX_RE = /^(?:playground|schedule|heartbeat|webhook|a2a|consolidate|owner):/i;
 
 const EXPLICIT_CONNECT_ERROR_RE =
   /\b(?:ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|UND_ERR_CONNECT_TIMEOUT)\b|connect\s+ETIMEDOUT/i;

@@ -2,6 +2,7 @@
  * server-side per-connection secret files. */
 import { z } from "zod";
 import { CHANNEL_IDS, type ChannelId } from "./model.ts";
+import { orchestrationPolicySchema } from "./orchestration-policy.ts";
 
 export const idSchema = z.string().min(1).max(256);
 export const maxConnections = 50;
@@ -152,6 +153,7 @@ export const spaceCapabilitiesSchema = z
     knowledgeNamespaces: z.array(z.string().trim().min(1).max(256)).max(16).default([]),
     toolGuides: z.array(spaceToolGuideSchema).max(32).default([]),
     extraPrompt: z.string().max(4_000).default(""),
+    orchestration: orchestrationPolicySchema.optional(),
   })
   .strict();
 export type SpaceCapabilitiesConfig = z.output<typeof spaceCapabilitiesSchema>;
@@ -201,6 +203,8 @@ const botConfigRawSchema = z
   .object({
     /** Optional explicit Space directory override; otherwise inferred from target. */
     spacePath: z.string().max(1024).optional(),
+    /** Unify Paseo UI chat and authorized owner IM DM onto canonical `"owner:main"` session. */
+    unifiedOwnerSession: z.boolean().default(false),
     identity: botIdentitySchema.default(() => botIdentitySchema.parse({})),
     memory: botMemoryConfigSchema.default(() => botMemoryConfigSchema.parse({})),
     collaboration: botCollaborationSchema.default(() => botCollaborationSchema.parse({})),

@@ -1023,7 +1023,7 @@ export const paseoPluginControlRpc = defineRpc({
 export interface OutboundQueueItemView {
   readonly id: string;
   readonly dedupeKey: string;
-  readonly source: "schedule" | "webhook" | "card" | "deferred" | "studio";
+  readonly source: "schedule" | "webhook" | "card" | "deferred" | "studio" | "turn_relay" | "trigger";
   readonly sourceId: string | null;
   readonly sourceName: string;
   readonly botId: string;

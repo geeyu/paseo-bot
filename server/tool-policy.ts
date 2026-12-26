@@ -137,6 +137,7 @@ export interface EffectiveToolCatalogInput {
   hasGenerateImages: boolean;
   hasOpenImageStudio: boolean;
   hasPaseoAdmin: boolean;
+  hasDispatchWorker?: boolean;
   hasKnowledgeDeps: boolean;
 }
 
@@ -352,10 +353,12 @@ export function resolveEffectiveToolCatalog(input: EffectiveToolCatalogInput): E
   }
 
   if (policy.allowPaseoAdmin && input.hasPaseoAdmin) {
+    const adminCandidates: string[] = [...PASEO_ADMIN_TOOL_NAMES];
+    if (input.hasDispatchWorker) adminCandidates.push("im_dispatch_worker");
     addGroup(
       "paseoAdmin",
       "Paseo 宿主机与研发智能体管理",
-      PASEO_ADMIN_TOOL_NAMES,
+      adminCandidates,
       (active) => `使用 ${active.map((t) => `\`${t}\``).join(" / ")} 管理 Paseo 项目、工作区、插件与研发智能体。`,
     );
   }

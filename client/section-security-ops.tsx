@@ -67,6 +67,7 @@ function applySecurityProfile(curBot: BotConfig, nextProfile: SecurityProfile): 
   if (nextProfile === "personal_admin") {
     return {
       ...curBot,
+      unifiedOwnerSession: true,
       memory: { ...curBot.memory, inheritShared: true },
       collaboration: { ...curBot.collaboration, discoverable: true, acceptsDelegation: true },
       dlp: { enabled: true, redactSecrets: true, redactHostPaths: false, redactPii: true },

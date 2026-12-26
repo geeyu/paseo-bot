@@ -80,6 +80,7 @@ const stateSchema = z
             agentId: z.string().max(256).nullable().default(null),
             workspaceId: z.string().max(256).nullable().default(null),
             configRevision: z.number().int().nonnegative().nullable().default(null),
+            agentConfigFingerprint: z.string().max(64).nullable().optional(),
             sessionNonce: z.number().int().nonnegative().default(0),
             updatedAt: z.number().int(),
           })

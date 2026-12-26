@@ -54,6 +54,7 @@ export interface ManagerOpsDeps {
       background?: boolean;
       persistConversation?: boolean;
       extraLabels?: Record<string, string>;
+      origin?: "wake" | "schedule" | "webhook";
     },
   ) => Promise<string>;
   deliverOutboundText: (
@@ -143,6 +144,7 @@ export class ManagerOpsService {
       title: `告警排查 · ${safeTitle.slice(0, 40)}`,
       background: true,
       persistConversation: false,
+      origin: "webhook",
       ...(entry.chatId?.trim() ? { extraLabels: { [TARGET_CHAT_LABEL]: entry.chatId.trim() } } : {}),
     });
     const safeReply = (await redactOutboundText(rawReply, botCfg.dlp)).text;
